@@ -15,15 +15,16 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from functools import cache, lru_cache, partial
+from functools import cache, partial
 from http.cookiejar import Cookie
 from pathlib import Path
+from uuid import uuid4
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
 from .atomic_io import atomic_write_json, file_transaction
-from .wmxy_auth import AuthCredentialsError, AuthError, AuthNetworkError, login_and_refresh
+from .wmxy_auth import AuthCredentialsError, AuthError, AuthNetworkError, AuthTimeout, login_and_refresh
 from .electricity_meter import (
     FloorDirectory, MeterAddress, MeterLookupError, RoomOption, _building_key, _campus_key, _floor, _normalize,
     _numbered_building,
@@ -325,10 +326,13 @@ def validate_context(context: object) -> None:
         not isinstance(context, dict)
         or not CONTEXT_FIELDS <= context.keys()
         or not context.keys() <= CONTEXT_FIELDS | CONTEXT_EXTRAS
-        or any(not isinstance(context[field], str) or not context[field].strip() for field in CONTEXT_FIELDS)
+        or any(not isinstance(context[field], str) or not context[field].strip() for field in CONTEXT_FIELDS - {"cookie"})
+        or not isinstance(context["cookie"], str)
+        or (not context["cookie"].strip() and not context.get("session_id"))
     ):
         raise ElectricityInputError("云缴费上下文缺少有效会话和项目字段。")
-    _session_headers(context["cookie"], context["referer"])
+    # An empty renewable cookie can still be exchanged. This check sends no request.
+    _session_headers(context["cookie"] or "SESSION=expired", context["referer"])
 
 
 def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict, on_meter_error=str) -> list[dict]:
@@ -342,6 +346,8 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
     ):
         raise ElectricityInputError("地址需要 campus、building、room，可选 meter、floor。")
     validate_context(context)
+    if not context["cookie"].strip():
+        raise ElectricityExpiredError("云缴费会话已过期。")
 
     _restore_jar(http, context)
     live = "directory" not in context
@@ -367,6 +373,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             candidates = suggest_targets(_catalog(catalog_level), address)
         raise ElectricityLookupError(str(exc), candidates) from None
     results = []
+    denied = None
     for meter in meters:
         room_ref = meter.query_params(
             schoolcode=context["schoolcode"], pay_pro_id=context["payProId"], business_type=context["businesstype"],
@@ -379,13 +386,17 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             reading = query_balance(http, room_ref, cookie=_cookie_for(http, ROOM_STATE), referer=context["referer"])
             if reading.quantity is None:
                 raise ElectricityProtocolError("云缴费未返回该表电量。")
-        except (ElectricityNetworkError, ElectricityProtocolError) as exc:
+        except (ElectricityNetworkError, ElectricityProtocolError, ElectricityAccessDenied) as exc:
+            if isinstance(exc, ElectricityAccessDenied):
+                denied = exc
             if len(meters) == 1:
                 raise
             result["error"] = on_meter_error(exc)
         else:
             result.update(asdict(reading))
         results.append(result)
+    if denied is not None and all("error" in item for item in results):
+        raise denied
     return results
 
 
@@ -522,10 +533,23 @@ def saved_scope(path: Path) -> str:
     return _scope(_load_context(path))
 
 
-@lru_cache(maxsize=32)
-def _last_renewal(path: Path) -> dict:
-    # Access under the context file lock. A failed renewal can leave the file unchanged.
-    return {}
+def _auth_stamp(context):
+    # Ordinary routing cookies may rotate without renewing the login.
+    if context.get("cookie_jar") is not None:
+        sessions = [row for row in context["cookie_jar"] if row[0] == "SESSION"]
+    else:
+        sessions = [c.strip() for c in context["cookie"].split(";") if c.strip().startswith("SESSION=")]
+    login = (_scope(context), context.get("session_id"), context.get("login_token"), sessions)
+    return hashlib.sha256(json.dumps(login, sort_keys=True).encode()).hexdigest()
+
+
+def _renewal_receipt(path):
+    return _load_context(path) if path.exists() else {}
+
+
+_RENEWAL_ERRORS = {kind.__name__: kind for kind in (
+    ElectricityExpiredError, ElectricityAuthError, ElectricityTimeout, ElectricityNetworkError,
+    ElectricityProtocolError, ElectricityAccessDenied, ElectricityInputError)}
 
 
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
@@ -540,7 +564,8 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
     # 读取时避开尚未完成的续期，普通网络查询期间不占锁。
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
         context = _load_context(path)
-        started = time.monotonic()
+        receipt_path = Path(f"{path}.renewal.json")
+        seen = _renewal_receipt(receipt_path).get("id")
         if expected_scope is not None and _scope(context) != expected_scope:
             raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
     try:
@@ -552,14 +577,14 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
             current = _load_context(path)
             if _scope(current) != _scope(context):
                 raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。") from None
-            stamp = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).digest()
-            last = _last_renewal(path.resolve())
-            if last.get("stamp") == stamp and last["finished"] >= started:
-                if last["error"]:
-                    kind, message = last["error"]
-                    raise kind(message) from None
-            elif current == context:
-                error = None
+            stamp = _auth_stamp(context)
+            last = _renewal_receipt(receipt_path)
+            if last.get("id") != seen and last.get("stamp") == stamp:
+                if last.get("error"):
+                    kind = _RENEWAL_ERRORS.get(last["error"], ElectricityProtocolError)
+                    raise kind(last["message"]) from None
+            elif _auth_stamp(current) == stamp:
+                receipt = {"id": uuid4().hex, "stamp": stamp}
                 try:
                     report = refresh_saved(path, deadline=deadline)
                     if not report["recognized"]:
@@ -567,14 +592,14 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                             raise ElectricityProtocolError(report["reason"]) from None
                         raise
                 except ElectricityError as exc:
-                    error = (type(exc), str(exc))
+                    receipt.update(error=type(exc).__name__, message=str(exc))
+                    atomic_write_json(receipt_path, receipt)
                     raise
-                finally:
-                    last.update(stamp=stamp, finished=time.monotonic(), error=error)
+                atomic_write_json(receipt_path, receipt)
             context = _load_context(path)
         outcomes, cookies = _query_once(context, address, deadline, on_meter_error)
     old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
-    if cookies != old_cookies and any("error" not in item for item in outcomes):
+    if cookies.get("cookie") and cookies != old_cookies and any("error" not in item for item in outcomes):
         with file_transaction(path, timeout=_seconds_left(deadline, 30)):
             if _load_context(path) == context:
                 _save_cookies(path, context, cookies)
@@ -686,6 +711,8 @@ def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
                 session, user = login_and_refresh(
                     auth_http, token=context["login_token"], user_id=context["user_id"],
                     user_name=context["login_name"], device=_login_device(context))
+        except AuthTimeout:
+            raise ElectricityTimeout("刷新电费登录态超时，请稍后再试。") from None
         except AuthNetworkError:
             raise ElectricityNetworkError("暂时连不上电费登录服务，请稍后再试。") from None
         except AuthCredentialsError:

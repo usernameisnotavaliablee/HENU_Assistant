@@ -403,3 +403,48 @@ def test_two_overlapping_expired_requests_share_a_failed_renewal(monkeypatch, tm
             with pytest.raises(ec.ElectricityNetworkError):
                 job.result(timeout=3)
     assert attempts == [1]
+
+
+def test_unrelated_cookie_rotation_does_not_skip_renewal(monkeypatch, tmp_path):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    path = tmp_path / "operator"
+    old = {**_context(), "cookie": "SESSION=old", "session_id": "renewable"}
+    atomic_write_json(path, old)
+    def query(context, *args):
+        if context["cookie"].startswith("SESSION=old"):
+            atomic_write_json(path, {**old, "cookie": "SESSION=old; route=ordinary"})
+            raise ec.ElectricityExpiredError("过期")
+        return [{"room": "101"}], {"cookie": context["cookie"]}
+    def refresh(path, **kwargs):
+        atomic_write_json(path, {**ec._load_context(path), "cookie": "SESSION=fresh; route=ordinary"})
+        return {"recognized": True}
+    monkeypatch.setattr(ec, "_query_once", query)
+    monkeypatch.setattr(ec, "refresh_saved", refresh)
+    assert ec.query_saved(path, "东苑26 101") == [{"room": "101"}]
+
+
+def test_empty_cookie_on_success_does_not_break_next_query(tmp_path, monkeypatch):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    path = tmp_path / "operator"
+    original = {**_context(), "cookie": "SESSION=old", "session_id": "renewable"}
+    atomic_write_json(path, original)
+    monkeypatch.setattr(ec, "_query_once", lambda *a: ([{"room": "101"}], {"cookie": ""}))
+    assert ec.query_saved(path, "东苑26 101")
+    assert ec._load_context(path) == original
+    ec.validate_context({**original, "cookie": ""})
+
+
+def test_partial_403_keeps_other_reading():
+    from campus_core import electricity_client as ec
+    context = {**_context(), "directory": [{
+        "campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+        "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    def school(request):
+        if request.url.params["roomverify"] == "lamp":
+            return httpx.Response(403)
+        return httpx.Response(200, json={"returncode": "100", "quantity": "12", "quantityunit": "度"})
+    with httpx.Client(transport=httpx.MockTransport(school)) as http:
+        result = ec.query_address(http, "东苑26 638", context=context)
+    assert result[0]["quantity"] == 12 and "403" in result[1]["error"]

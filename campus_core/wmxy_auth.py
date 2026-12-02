@@ -37,6 +37,10 @@ class AuthNetworkError(AuthError):
     pass
 
 
+class AuthTimeout(AuthNetworkError):
+    """The login provider did not reply before the deadline."""
+
+
 class AuthCredentialsError(AuthError):
     pass
 
@@ -78,6 +82,8 @@ def exchange_secret(http: httpx.Client, *, root: str = AUTH_ROOT) -> CampusSessi
                              headers={"Content-Type": "application/text"})
     except httpx.DecodingError:
         raise AuthError("密钥交换响应无法解码。") from None
+    except httpx.TimeoutException:
+        raise AuthTimeout("完美校园登录超时。") from None
     except httpx.RequestError:
         raise AuthNetworkError("无法连接完美校园登录接口。") from None
     if response.status_code != 200:
@@ -139,6 +145,8 @@ def _post_login(http: httpx.Client, session: CampusSession, inner: dict, *, root
                              headers={"Content-Type": "application/text", "campusSign": sign})
     except httpx.DecodingError:
         raise AuthError("登录响应无法解码。") from None
+    except httpx.TimeoutException:
+        raise AuthTimeout("完美校园登录超时。") from None
     except httpx.RequestError:
         raise AuthNetworkError("无法连接完美校园登录接口。") from None
     return _open(response, session)
