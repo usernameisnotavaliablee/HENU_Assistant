@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import time
 from pathlib import Path
@@ -44,24 +45,25 @@ class FileLock:
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
 
         while time.monotonic() < deadline:
-            fd: int | None = None
+            fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                 if os.fstat(fd).st_size == 0:
                     os.write(fd, b"\0")
                 os.lseek(fd, 0, os.SEEK_SET)
-                self._lock_fd(fd)
-                self._fd = fd
-                return True
-            except OSError:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    time.sleep(min(0.05, remaining))
+                try:
+                    self._lock_fd(fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        raise
+                else:
+                    self._fd = fd
+                    return True
+            finally:
+                if self._fd is None:
+                    os.close(fd)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
 
         return False
 

@@ -87,7 +87,8 @@ def test_renewal_failure_reaches_bot_without_overwriting_context(monkeypatch, tm
     monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
     monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
     result = HenuPluginService(tmp_path)._electricity_query({"text": "东苑26 638"})
-    assert result == {"success": False, "msg": message}
+    assert not result["success"] and result["msg"] == message
+    assert result["feedback_id"] in result["reply_text"]
     assert path.read_bytes() == before
 
 
@@ -321,3 +322,20 @@ def test_reimport_separates_credentials_and_cached_directory(monkeypatch, tmp_pa
     if keeps_directory:
         expected["directory"] = []
     assert ec._load_context(path) == expected
+
+
+def test_permission_failure_has_searchable_feedback(monkeypatch, tmp_path, caplog):
+    from campus_core.empty_classroom import lock
+    from henu_plugin.service import HenuPluginService
+
+    path = tmp_path / "private-room-name.json"
+    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
+    def denied(*args, **kwargs):
+        raise PermissionError(13, "synthetic-secret", str(path))
+    monkeypatch.setattr(lock.os, "open", denied)
+    service = HenuPluginService(tmp_path)
+    refs = [service._electricity_query({"text": "东苑26 638"})["feedback_id"] for _ in range(2)]
+    assert refs[0] != refs[1]
+    assert all(ref.startswith("电费-301-") and ref in caplog.text for ref in refs)
+    assert "lock.py.acquire:" in caplog.text and "synthetic-secret" not in caplog.text
+    assert "private-room-name" not in caplog.text and "638" not in caplog.text.split("steps=")[-1]

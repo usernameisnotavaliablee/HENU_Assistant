@@ -83,6 +83,10 @@ class ElectricityNetworkError(ElectricityError):
     pass
 
 
+class ElectricityTimeout(ElectricityNetworkError):
+    pass
+
+
 class ElectricityProtocolError(ElectricityError):
     pass
 
@@ -124,7 +128,7 @@ def _get_json(http: httpx.Client, url: str, params: dict[str, str], headers: dic
         else:
             response = http.get(url, params=params, headers=headers, follow_redirects=False)
     except httpx.TimeoutException:
-        raise ElectricityNetworkError("电量查询超时。") from None
+        raise ElectricityTimeout("电量查询超时。") from None
     except httpx.DecodingError:
         raise ElectricityProtocolError("无法解码云缴费响应。") from None
     except httpx.RequestError:
@@ -194,6 +198,8 @@ def _area_aliases() -> dict[str, dict[str, str]]:
     path = Path(__file__).with_name("config") / "electricity_area_aliases.toml"
     try:
         aliases = tomllib.loads(path.read_text(encoding="utf-8"))
+    except PermissionError:
+        raise
     except (OSError, ValueError):
         raise ElectricityInputError("无法读取园区别名数据。") from None
     if not isinstance(aliases, dict) or any(
@@ -393,6 +399,8 @@ def _load_context(path: Path) -> dict:
             if not isinstance(context, dict):
                 raise ElectricityInputError("云缴费上下文必须是 JSON 对象。")
             return context
+    except PermissionError:
+        raise
     except (OSError, ValueError):
         raise ElectricityInputError("无法读取云缴费上下文 JSON。") from None
 
@@ -479,7 +487,7 @@ def _seconds_left(deadline: float | None, cap: float) -> float:
         return cap
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ElectricityNetworkError("电费查询超时，请稍后再试。")
+        raise ElectricityTimeout("电费查询超时，请稍后再试。")
     return min(cap, remaining)
 
 

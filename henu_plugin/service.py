@@ -20,6 +20,7 @@ import mcp_server
 from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
+from henu_plugin.electricity_errors import failure as electricity_failure
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
     LIBRARY_QUERY_CACHE,
@@ -1027,10 +1028,8 @@ class HenuPluginService:
         future.add_done_callback(lambda _: _ELECTRICITY_SLOT.release())
         try:
             result = await asyncio.wait_for(asyncio.wrap_future(future), max(0, deadline - time.monotonic()))
-        except TimeoutError:
-            result = {"success": False, "error_code": "electricity_timeout", "msg": "电费查询超时，请稍后再试。"}
-        except Exception:
-            result = {"success": False, "msg": "电费查询暂时失败，请稍后再试。"}
+        except Exception as exc:
+            result = electricity_failure(exc)
         return self._cli_result(spec, result, redact_cli_command(spec.raw))
 
     def _electricity_query(self, params: dict[str, Any], *, deadline: float | None = None,
@@ -1054,10 +1053,8 @@ class HenuPluginService:
                                 "floor": item.floor, "meter": item.meter, "command_text": item.command_text}
                                for item in exc.candidates],
             }
-        except electricity_client.ElectricityAuthError:
-            return {"success": False, "msg": "电费查询的登录态已失效，请联系管理员重新导入。"}
-        except electricity_client.ElectricityError as exc:
-            return {"success": False, "msg": str(exc)}
+        except (electricity_client.ElectricityError, OSError) as exc:
+            return electricity_failure(exc)
         first = outcomes[0]
         floor = _text(first.get("floor"))
         if floor.lstrip("+-").isdigit():
