@@ -271,7 +271,9 @@ class HenuCliSafe(HenuCli):
         hint = self._build_llm_hint(result)
         result["llm_hint"] = hint
         result["cli_hint"] = hint
-        print(f"[henu_cli.llm_hint] {hint}", flush=True)
+        cli = result.get("cli") or {}
+        if cli.get("resolved_tool") != "electricity_query":
+            print(f"[henu_cli.llm_hint] {hint}", flush=True)
 
     def _build_llm_hint(self, result: dict[str, Any]) -> str:
         cli = result.get("cli") if isinstance(result.get("cli"), dict) else {}

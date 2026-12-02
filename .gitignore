@@ -62,4 +62,5 @@ henu_profile.json
 period_time_*.json
 xiqueer_*.json
 .food-drafts/
+*.queue.sqlite3*
 .ruff_cache/
