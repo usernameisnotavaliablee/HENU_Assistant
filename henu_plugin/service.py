@@ -1030,6 +1030,7 @@ class HenuPluginService:
                     return {"success": False, "msg": "当前私聊没有这个候选，请重新提供宿舍地址。"}
                 text = choices[int(index) - 1]["command_text"]
             address = electricity_client.parse_meter_text(text)
+            self.electricity_choices.delete(choice_key)
         except electricity_client.MeterLookupError as exc:
             return {"success": False, "msg": str(exc)}
         except Exception as exc:
@@ -1097,7 +1098,9 @@ class HenuPluginService:
             return electricity_failure(electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。"))
         try:
             kwargs = {"expected_scope": scope} if scope is not None else {}
-            outcomes = electricity_client.query_saved(path, address or _text(params.get("text")), deadline=deadline, **kwargs)
+            outcomes = electricity_client.query_saved(
+                path, address or _text(params.get("text")), deadline=deadline, **kwargs,
+                on_meter_error=lambda exc: electricity_failure(exc)["reply_text"])
         except electricity_client.ElectricityLookupError as exc:
             lines = [str(exc)]
             lines.extend(f"{i}. 电费 {item.command_text}" for i, item in enumerate(exc.candidates, 1))

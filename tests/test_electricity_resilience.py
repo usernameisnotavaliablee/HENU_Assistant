@@ -35,7 +35,7 @@ def test_access_denied_does_not_trigger_refresh(monkeypatch, tmp_path):
                     '"businesstype":"b","session_id":"sess"}' % (ORIGIN + "/CloudPayment/bill/selectPayProject.do"),
                     encoding="utf-8")
     path.chmod(0o600)
-    monkeypatch.setattr(ec, "_query_once", lambda context, address, deadline: (_ for _ in ()).throw(
+    monkeypatch.setattr(ec, "_query_once", lambda context, address, deadline, on_meter_error: (_ for _ in ()).throw(
         ElectricityAccessDenied("云缴费暂未允许选房或查询。")))
     monkeypatch.setattr(ec, "refresh_saved", lambda p: pytest.fail("受限不应触发换票"))
     with pytest.raises(ElectricityAccessDenied):
@@ -355,7 +355,7 @@ def test_parallel_rooms_share_one_renewal_and_keep_reimport(monkeypatch, tmp_pat
     resume = Event()
     renewals = []
 
-    def query(context, address, deadline):
+    def query(context, address, deadline, on_meter_error):
         if context["session_id"] == "old":
             both_expired.wait(3)
             raise ec.ElectricityAuthError("过期")
@@ -378,3 +378,28 @@ def test_parallel_rooms_share_one_renewal_and_keep_reimport(monkeypatch, tmp_pat
         resume.set()
         assert [job.result()[0]["room"] for job in jobs] == ["101", "102"]
     assert renewals == [1] and ec._load_context(path) == imported
+
+
+def test_two_overlapping_expired_requests_share_a_failed_renewal(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    path = tmp_path / "ctx"
+    atomic_write_json(path, {**_context(), "session_id": "old"})
+    both = Barrier(2)
+    def expired(*args):
+        both.wait(2)
+        raise ec.ElectricityExpiredError("过期")
+    attempts = []
+    def renew(*args, **kwargs):
+        attempts.append(1)
+        raise ec.ElectricityNetworkError("网络暂时不可用")
+    monkeypatch.setattr(ec, "_query_once", expired)
+    monkeypatch.setattr(ec, "refresh_saved", renew)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(ec.query_saved, path, f"东苑26 {n}") for n in (101, 102)]
+        for job in jobs:
+            with pytest.raises(ec.ElectricityNetworkError):
+                job.result(timeout=3)
+    assert attempts == [1]

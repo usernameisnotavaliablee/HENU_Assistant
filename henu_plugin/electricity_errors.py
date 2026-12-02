@@ -30,6 +30,8 @@ def failure(exc, *, registration=False):
         number, code, wording = 101, "electricity_busy", "这次没能排进队列，请联系管理员。"
     elif isinstance(exc, (TimeoutError, ec.ElectricityTimeout)):
         number, code, wording = 102, "electricity_timeout", "本次电费查询超时，请稍后再试。"
+        if isinstance(exc, ec.ElectricityTimeout) and "刷新电费登录态" in str(exc):
+            wording = str(exc)
     elif isinstance(exc, ec.ElectricityAuthError):
         number, code, wording = 201, "electricity_auth", "电费查询的登录态已失效，请联系管理员重新导入。"
     elif isinstance(exc, PermissionError):

@@ -483,6 +483,10 @@ def test_cli_saves_rotated_cookie_after_success(monkeypatch, tmp_path, capsys, s
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
     assert main(["--context", str(context)]) == (0 if status == 200 else 1)
     stored = json.loads(context.read_text(encoding="utf-8"))
+    if status == 200:
+        from campus_core.electricity_client import _scope
+        assert _scope(saved) == _scope(stored)
+        assert stored.pop("operator_scope")
     assert stored == ({**saved, "cookie": "TEST=rotated; KEEP=1; NEW=2"} if status == 200 else saved)
     assert context.stat().st_mode & 0o777 == 0o600
     assert "rotated" not in "".join(capsys.readouterr())

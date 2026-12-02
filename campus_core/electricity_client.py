@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from http.cookiejar import Cookie
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -44,7 +44,7 @@ PROJECT_FIELDS = {"schoolcode", "payProId", "businesstype"}
 CONTEXT_FIELDS = PROJECT_FIELDS | {"cookie", "referer"}
 RENEWAL_FIELDS = {"session_id", "custom_id", "login_token", "user_id", "login_name",
                   "device_id", "device_model", "device_product", "device_release"}
-CONTEXT_EXTRAS = RENEWAL_FIELDS | {"directory", "cookie_jar"}
+CONTEXT_EXTRAS = RENEWAL_FIELDS | {"directory", "cookie_jar", "operator_scope"}
 
 # httpx 的 INFO 请求日志含完整 URL，云缴费查询参数里有电表 ID，不进宿主日志。
 logging.getLogger("httpx").addFilter(lambda record: ORIGIN not in str(record.args))
@@ -331,7 +331,7 @@ def validate_context(context: object) -> None:
     _session_headers(context["cookie"], context["referer"])
 
 
-def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict) -> list[dict]:
+def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict, on_meter_error=str) -> list[dict]:
     """用官方目录定位电表，逐表返回读数或脱敏错误。"""
     if not isinstance(address, (str, MeterAddress)) and (
         not isinstance(address, dict)
@@ -382,7 +382,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
         except (ElectricityNetworkError, ElectricityProtocolError) as exc:
             if len(meters) == 1:
                 raise
-            result["error"] = str(exc)
+            result["error"] = on_meter_error(exc)
         else:
             result.update(asdict(reading))
         results.append(result)
@@ -479,6 +479,8 @@ def _cookie_snapshot(http: httpx.Client) -> dict:
 
 def _save_cookies(path, context, cookies):
     updated = context.copy()
+    if not any(context.get(k) for k in ("user_id", "login_name", "session_id")):
+        updated.setdefault("operator_scope", _legacy_owner(context))
     updated.pop("cookie_jar", None)
     atomic_write_json(path, {**updated, **cookies})
 
@@ -499,19 +501,19 @@ def _http_client(deadline: float | None) -> httpx.Client:
     return httpx.Client(timeout=12, trust_env=False, event_hooks={"request": [apply_budget]})
 
 
-def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None) -> tuple[list[dict], dict]:
+def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None, on_meter_error=str) -> tuple[list[dict], dict]:
     with _http_client(deadline) as http:
-        outcomes = query_address(http, address, context=context)
+        outcomes = query_address(http, address, context=context, on_meter_error=on_meter_error)
         return outcomes, _cookie_snapshot(http)
 
 
-def _account_project(context: dict) -> tuple:
-    return tuple(context.get(k) for k in ("user_id", "login_name", "schoolcode", "payProId", "businesstype"))
+def _legacy_owner(context: dict) -> str:
+    return context.get("operator_scope") or hashlib.sha256(str(context.get("cookie")).encode()).hexdigest()
 
 
 def _scope(context: dict) -> str:
     # Legacy files may only identify their operator by an opaque session.
-    owner = context.get("user_id") or context.get("login_name") or context.get("session_id") or context.get("cookie")
+    owner = context.get("user_id") or context.get("login_name") or context.get("session_id") or _legacy_owner(context)
     fields = (owner, *(context.get(k) for k in sorted(PROJECT_FIELDS)))
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
@@ -520,8 +522,15 @@ def saved_scope(path: Path) -> str:
     return _scope(_load_context(path))
 
 
+@lru_cache(maxsize=32)
+def _last_renewal(path: Path) -> dict:
+    # Access under the context file lock. A failed renewal can leave the file unchanged.
+    return {}
+
+
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
-                deadline: float | None = None, expected_scope: str | None = None) -> list[dict]:
+                deadline: float | None = None, expected_scope: str | None = None,
+                on_meter_error=str) -> list[dict]:
     """用私有上下文文件查询；会话过期时先 pay.do 换票重试一次，有读数时回写 Cookie。"""
     if isinstance(address, str):
         try:
@@ -531,25 +540,39 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
     # 读取时避开尚未完成的续期，普通网络查询期间不占锁。
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
         context = _load_context(path)
+        started = time.monotonic()
         if expected_scope is not None and _scope(context) != expected_scope:
             raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
     try:
-        outcomes, cookies = _query_once(context, address, deadline)
+        outcomes, cookies = _query_once(context, address, deadline, on_meter_error)
     except ElectricityAuthError:
         if not auto_refresh or not context.get("session_id"):
             raise
         with file_transaction(path, timeout=_seconds_left(deadline, 30)):
             current = _load_context(path)
-            if _account_project(current) != _account_project(context):
+            if _scope(current) != _scope(context):
                 raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。") from None
-            if current == context:
-                report = refresh_saved(path, deadline=deadline)
-                if not report["recognized"]:
-                    if not report.get("session_expired") and report.get("reason"):
-                        raise ElectricityProtocolError(report["reason"]) from None
+            stamp = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).digest()
+            last = _last_renewal(path.resolve())
+            if last.get("stamp") == stamp and last["finished"] >= started:
+                if last["error"]:
+                    kind, message = last["error"]
+                    raise kind(message) from None
+            elif current == context:
+                error = None
+                try:
+                    report = refresh_saved(path, deadline=deadline)
+                    if not report["recognized"]:
+                        if not report.get("session_expired") and report.get("reason"):
+                            raise ElectricityProtocolError(report["reason"]) from None
+                        raise
+                except ElectricityError as exc:
+                    error = (type(exc), str(exc))
                     raise
+                finally:
+                    last.update(stamp=stamp, finished=time.monotonic(), error=error)
             context = _load_context(path)
-        outcomes, cookies = _query_once(context, address, deadline)
+        outcomes, cookies = _query_once(context, address, deadline, on_meter_error)
     old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
     if cookies != old_cookies and any("error" not in item for item in outcomes):
         with file_transaction(path, timeout=_seconds_left(deadline, 30)):
@@ -572,8 +595,8 @@ _EXCHANGE_HTTP_REASONS = {
 def _exchange_get(http: httpx.Client, url, **kwargs) -> httpx.Response:
     try:
         response = http.get(url, **kwargs)
-    except (httpx.TimeoutException, ElectricityNetworkError):
-        raise ElectricityNetworkError("刷新电费登录态超时，未收到 HTTP 状态码，请稍后再试。") from None
+    except (httpx.TimeoutException, ElectricityTimeout):
+        raise ElectricityTimeout("刷新电费登录态超时，未收到 HTTP 状态码，请稍后再试。") from None
     except httpx.DecodingError:
         raise ElectricityProtocolError("刷新电费登录态失败，无法解码云缴费响应，请稍后再试。") from None
     except httpx.RequestError:
@@ -712,10 +735,12 @@ def main(argv: list[str] | None = None) -> int:
             with file_transaction(args.context):
                 if args.context.exists():
                     previous = _load_context(args.context)
-                    previous.pop("cookie_jar", None)
                     cookie_changed = previous.get("cookie") != context["cookie"]
                     school_changed = previous.get("schoolcode") != context["schoolcode"]
+                    if cookie_changed or school_changed:
+                        previous.pop("cookie_jar", None)
                     if school_changed or (cookie_changed and not args.keep_renewal):
+                        previous.pop("operator_scope", None)
                         for field in RENEWAL_FIELDS:
                             previous.pop(field, None)
                     if cookie_changed or any(previous.get(key) != context[key] for key in PROJECT_FIELDS):
