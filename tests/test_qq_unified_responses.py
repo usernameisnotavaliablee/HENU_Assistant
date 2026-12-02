@@ -856,3 +856,56 @@ def test_private_choices_only_reuse_that_users_selected_room(harness, monkeypatc
         assert "102室" in (await call("甲", "electricity select 2"))["reply_text"]
     asyncio.run(run())
     assert returned == [parse_meter_text("错苑26 100照明"), parse_meter_text("东苑26 102照明 --floor 2")]
+
+
+@pytest.mark.parametrize("schedule_first", [False, True])
+def test_model_double_calls_both_tools_and_shows_both_cards(harness, monkeypatch, tmp_path, schedule_first):
+    """The assistant plays the LLM. The real QQ tools and HTTP client consume fixtures."""
+    import httpx
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    from henu_plugin.hardened_service import HardenedHenuPluginService
+    from henu_plugin.storage_adapter import PluginStorageAdapter
+
+    fixture = tmp_path / "operator.json"
+    atomic_write_json(fixture, {
+        "cookie": "SESSION=fixture", "referer": ec.ORIGIN + "/CloudPayment/bill/selectPayProject.do",
+        "schoolcode": "sample", "payProId": "sample", "businesstype": "electricity",
+        "directory": [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+                       "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]})
+    school_requests = []
+    def school(request):
+        assert request.url.path.endswith("/getRoomState.do")
+        meter = request.url.params["roomverify"]
+        school_requests.append(meter)
+        return httpx.Response(200, json={"returncode": "100", "quantityunit": "度",
+                                         "quantity": {"air": "42.18", "lamp": "12.35"}[meter]})
+    client = httpx.Client
+    monkeypatch.setattr(ec, "_http_client", lambda deadline: client(transport=httpx.MockTransport(school)))
+    monkeypatch.setattr(PluginStorageAdapter, "_shared_temp_dir", tmp_path)
+    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(fixture))
+    service = HardenedHenuPluginService(tmp_path)
+    harness.plugin.service = service
+    service._tool_dispatch["schedule_query"] = lambda p: {
+        "success": True, "date": p["target_date"], "week_filter_applied": True,
+        "day_schedule": [{"course": "数据结构", "period": "第1–2节"}], "reply_text": "明天有数据结构。"}
+
+    async def run():
+        commands = ["electricity 东苑26 638", "schedule day --date 2026-12-03"]
+        if schedule_first:
+            commands.reverse()
+        cards = []
+        for command in commands:
+            result = await harness.tool.call({"command": command}, harness.session, 1)
+            assert result["success"], result
+            cards.append({"ref": result["display_ref"]})
+        assert (await harness.presenter.call({"cards": cards}, harness.session, 1))["success"]
+        ctx = harness.context(1)
+        await harness.listener.present(ctx)
+        reply = ctx.event.reply[0]["text"]
+        assert all(item in reply for item in ["42.18", "12.35", "数据结构"])
+        group = Session(launcher_type=LauncherTypes.GROUP, launcher_id="群", sender_id="甲")
+        denied = await harness.tool.call({"command": commands[1 if schedule_first else 0]}, group, 2)
+        assert denied["error_code"] == "private_reply_required"
+    asyncio.run(run())
+    assert sorted(school_requests) == ["air", "lamp"]

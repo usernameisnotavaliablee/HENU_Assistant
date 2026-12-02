@@ -26,7 +26,7 @@
 | 登录态保存与服务器部署 | 已实现 cURL 导入为私有上下文、有读数时合并服务端新发的 Cookie；在已导入的项目文件上用 `ops/wmxy-login.py` 补齐续期信息，选房校验通过才更新 Cookie |
 | 自动续期 | 已打通：App 设备身份 + token 续期（`type=3`）+ `pay.do` 换票，过期自动重试。实测人为破坏会话后仍能自动恢复 |
 | 从 App 取会话 | 已可由 token 续期自动产生会话，日常无需 App；首次需 App 的 `deviceId` 与一次登录 |
-| LangBot CLI 与 QQ 入口 | 已接入 `electricity <宿舍>`，使用 `HENU_ELECTRICITY_CONTEXT` 指向的运营者登录态，仅私聊，单工作线程且不排队；真实 QQ 消息端到端待验收 |
+| LangBot CLI 与 QQ 入口 | 已接入 `electricity <宿舍>`，使用 `HENU_ELECTRICITY_CONTEXT` 指向的运营者登录态，仅私聊，fix 分支已支持同表合查、忙时排队、重启续办和按原私聊回信。真实 QQ 待验收 |
 | 脱离 AVD 的持续使用 | 关停 AVD 后查询成功。`SESSION` 约 1 小时绝对有效期，过期由 `query_saved()` 自动换票，不需要定时任务 |
 
 历史测试数量属于对应记录的基线；修改后按本次代码重新验证，并记录实际结果。

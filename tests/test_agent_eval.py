@@ -97,3 +97,29 @@ def test_week_eval_rejects_replacing_a_week_card_with_daily_cards(monkeypatch, n
     report = evaluate(case, SimpleNamespace(base_url='https://synthetic.invalid', model='synthetic', presentation=True), [], 'synthetic')
     assert not report['passed']
     assert 'missing_card_text:本周课表' in report['turns'][0]['problems']
+
+
+@pytest.mark.parametrize("case_id,dialogue", [
+    ("electricity_then_schedule", [(["electricity 东苑26栋638室", "schedule day --date 2026-10-21"], "照明12.35度，空调42.18度。明天无课。")]),
+    ("schedule_then_electricity", [(["schedule day --date 2026-10-21", "electricity 东苑26 638"], "明天无课，照明12.35度，空调42.18度。")]),
+    ("electricity_lighting", [(["electricity 东苑26 638照明"], "照明剩余12.35度。")]),
+    ("electricity_missing", [([], "你住哪栋楼、哪个房间？")]),
+    ("electricity_pick", [(["electricity 错苑26 638"], "想查东苑还是北苑？"), (["electricity select 2"], "北苑639室剩余18.27度。")]),
+    ("electricity_timeout", [(["electricity 东苑26 610"], "查电超时，反馈号是电费-102-TEST。")]),
+])
+def test_electricity_dialogues_with_a_scripted_model(monkeypatch, case_id, dialogue):
+    case = next(c for c in CASES if c["id"] == case_id)
+    transcript = []
+    for commands, reply in dialogue:
+        if commands:
+            transcript.append({"role": "assistant", "tool_calls": [
+                {"id": str(i), "function": {"name": "henu_cli", "arguments": json.dumps({"command": command})}}
+                for i, command in enumerate(commands)]})
+        transcript.append({"role": "assistant", "content": reply})
+    replies = iter(transcript)
+    def post(*args, **kwargs):
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"choices": [{"message": next(replies)}]})
+    monkeypatch.setenv("AGENT_EVAL_API_KEY", "synthetic-key")
+    monkeypatch.setattr("ops.evaluate_qq_agent.requests.post", post)
+    result = evaluate(case, SimpleNamespace(base_url="https://synthetic.invalid", model="stand-in"), [], "")
+    assert result["passed"], result

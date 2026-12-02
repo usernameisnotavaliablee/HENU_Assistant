@@ -20,6 +20,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from campus_core.electricity_meter import MeterLookupError, parse_meter_text
 from henu_plugin.cli import build_help_payload, inspect_cli_command
 from components.cli_tools.henu_cli_safe import HenuCliSafe
 
@@ -57,7 +58,61 @@ CASES = [
 ]
 
 
-def synthetic_tool(command, *, prepare=True):
+ELECTRICITY = {"tool": "electricity_query", "address": "东苑26 638"}
+TOMORROW = {"tool": "schedule_query", "params": {"view": "day", "target_date": "2026-10-21"}}
+for name, question in (
+    ("electricity_then_schedule", "电费 东苑26 638，顺便查明天课表。"),
+    ("schedule_then_electricity", "先查明天的课，再查东苑26栋638室的电费。"),
+):
+    CASES.append({"id": name, "turns": [question], "checks": [{
+        "calls": [ELECTRICITY, TOMORROW], "presentation_calls": [ELECTRICITY, TOMORROW],
+        "contains": ["12.35", "42.18"], "any_contains": ["无课", "没课", "没有课", "0门", "0 门", "当天无课程"]}]})
+CASES.extend([
+    {"id": "electricity_lighting", "turns": ["东苑26栋638室，只看照明，还剩多少度？"],
+     "checks": [{"calls": [{"tool": "electricity_query", "address": "东苑26 638照明"}],
+                 "contains": ["12.35"], "excludes": ["42.18"]}]},
+    {"id": "electricity_missing", "turns": ["查下电费"], "checks": [{
+        "forbidden_tools": ["electricity_query"], "any_contains": ["地址", "楼", "宿舍", "房号"]}]},
+    {"id": "electricity_pick", "turns": ["错苑26栋638室还有多少电？", "选第二个"],
+     "checks": [{"calls": [{"tool": "electricity_query", "address": "错苑26 638"}], "contains": ["东苑", "北苑"]},
+                {"calls": [{"tool": "electricity_query", "params": {"text": "select 2"}}],
+                 "contains": ["639", "18.27"]}]},
+    {"id": "electricity_timeout", "turns": ["东苑26栋610室的电量还剩多少？"],
+     "checks": [{"calls": [{"tool": "electricity_query", "address": "东苑26 610"}],
+                 "contains": ["电费-102-TEST", "超时"]}]},
+])
+
+
+def eval_address(text):
+    try:
+        return parse_meter_text(text)
+    except MeterLookupError:
+        return None
+
+
+def synthetic_electricity(text, choices):
+    if text.startswith("select "):
+        index = text.removeprefix("select ")
+        if index not in {str(i) for i in range(1, len(choices) + 1)}:
+            return {"success": False, "msg": "这个私聊没有该候选。"}
+        text = choices[int(index) - 1]["command_text"]
+    address = eval_address(text)
+    choices.clear()
+    if address == eval_address("错苑26 638"):
+        choices.extend([{"command_text": "东苑26 638"}, {"command_text": "北苑26 639"}])
+        return {"success": False, "candidates": list(choices), "reply_text": "请选择：1. 东苑26 638；2. 北苑26 639"}
+    if address == eval_address("东苑26 610"):
+        return {"success": False, "feedback_id": "电费-102-TEST", "reply_text": "查询超时，反馈号：电费-102-TEST"}
+    if address == eval_address("北苑26 639"):
+        return {"success": True, "reply_text": "北苑26栋639室，照明剩余 18.27 度。"}
+    if address == eval_address("东苑26 638照明"):
+        return {"success": True, "reply_text": "东苑26栋638室，照明剩余 12.35 度。"}
+    if address == eval_address("东苑26 638"):
+        return {"success": True, "reply_text": "东苑26栋638室，空调剩余 42.18 度，照明剩余 12.35 度。"}
+    return {"success": False, "msg": "请核对宿舍地址。"}
+
+
+def synthetic_tool(command, *, prepare=True, choices=None):
     spec = inspect_cli_command(command)
     if spec.error:
         return spec, {"success": False, "msg": spec.error}
@@ -75,6 +130,8 @@ def synthetic_tool(command, *, prepare=True):
                       'reply_text': '第8教学周。星期一：高等数学、计算机网络；……其余课程已省略，请查询指定日期。'}
         else:
             result = {"success": True, "date": day, "day_schedule": rows, "week_filter_applied": True, "teaching_week": 8, "msg": f"{day} 第8教学周，共{len(rows)}门课。"}
+    elif spec.resolved_tool == "electricity_query":
+        result = synthetic_electricity(p["text"], choices if choices is not None else [])
     elif spec.resolved_tool == "library_query" and p.get("view") == "locations":
         result = {"success": True, "source": "live", "date": p.get("target_date") or "2026-10-20", "locations": copy.deepcopy(REGIONS)}
     elif spec.resolved_tool == "library_query" and p.get("view") == "seats":
@@ -135,6 +192,7 @@ def evaluate(case, args, tools, prompt):
     store, owner = Presentations(), ('synthetic', 'person', 'synthetic', 'synthetic')
     messages = [{"role": "system", "content": prompt + "\n[HENU_RUNTIME_CONTEXT_V2]\ncampus_timezone=Asia/Shanghai\ncampus_now=2026-10-20T17:40:00+08:00\ncampus_weekday=星期二\naccount_bound=true"}]
     turns = []
+    choices = []
     for turn_id, (question, check) in enumerate(zip(case["turns"], case["checks"]), 1):
         store.begin(owner, turn_id, (None, None), time.monotonic())
         messages.append({"role": "user", "content": question})
@@ -169,7 +227,7 @@ def evaluate(case, args, tools, prompt):
                     messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
                     continue
                 command = params.get('command', '')
-                spec, result = synthetic_tool(command, prepare=not presentation_mode)
+                spec, result = synthetic_tool(command, prepare=not presentation_mode, choices=choices)
                 if presentation_mode:
                     prepared, selected = None, []
                     if result.get('confirmation_required') or result.get('external_committed'):
@@ -186,7 +244,7 @@ def evaluate(case, args, tools, prompt):
                     problems.append('preview_without_request')
                 if spec.error:
                     problems.append('invalid_cli')
-                elif (spec.resolved_tool not in {"library_query", "schedule_query", "system_status", "library_reserve", "empty_classroom_query"}
+                elif (spec.resolved_tool not in {"library_query", "schedule_query", "system_status", "library_reserve", "empty_classroom_query", "electricity_query"}
                       and not (spec.resolved_tool == 'preferences' and spec.params.get('action') == 'get')
                       and not spec.is_help):
                     problems.append('unexpected_operation')
@@ -197,6 +255,7 @@ def evaluate(case, args, tools, prompt):
             problems.append('missing_presentation')
         def matches(expected, options=None):
             return any(c['tool'] == expected['tool']
+                       and (not expected.get("address") or eval_address(c["params"].get("text", "")) == eval_address(expected["address"]))
                        and all(c['params'].get(k) == v for k, v in expected.get('params', {}).items())
                        and (not expected.get('area') or c['params'].get('area_id') == expected['area'] or c['params'].get('location') == next(r['location'] for r in REGIONS if r['area_id'] == expected['area']))
                        and (not expected.get('campus') or str(c['params'].get('campus_text') or '').removesuffix('校区') == expected['campus'].removesuffix('校区') or c['params'].get('campus_code') == '01')
