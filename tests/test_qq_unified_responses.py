@@ -640,15 +640,15 @@ def test_electricity_timeout_keeps_worker_slot_until_it_exits(harness, monkeypat
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("text", "kind", "sender", "expected"), [
-    ("电费 示例苑12 101照明", "person", "alice", "12 度"),
-    ("帮我查示例苑12栋101室电量", "person", "alice", "12 度"),
-    ("帮我查示例苑12栋101室电量", "group", "alice", "请在私聊"),
-    ("电费 示例苑12 101照明", "person", "", "无法确认"),
-    ("帮我查示例苑12栋101室电量，再看看课表", "person", "alice", None),
+@pytest.mark.parametrize(("text", "kind", "sender"), [
+    ("电费 示例苑12 101照明", "person", "alice"),
+    ("帮我查示例苑12栋101室电量", "person", "alice"),
+    ("帮我查示例苑12栋101室电量", "group", "alice"),
+    ("电费 示例苑12 101照明", "person", ""),
+    ("帮我查示例苑12栋101室电量，再看看课表", "person", "alice"),
 ])
-def test_electricity_normal_message_bypasses_storage_and_model(harness, monkeypatch, tmp_path,
-                                                               text, kind, sender, expected):
+def test_electricity_normal_message_reaches_model(harness, monkeypatch, tmp_path,
+                                                               text, kind, sender):
     from langbot_plugin.api.entities import events
 
     from campus_core import electricity_client
@@ -678,19 +678,9 @@ def test_electricity_normal_message_bypasses_storage_and_model(harness, monkeypa
                 break
         harness.plugin.get_plugin_storage.assert_not_awaited()
         harness.plugin.set_plugin_storage.assert_not_awaited()
-        if expected is None:
-            ctx.prevent_default.assert_not_called()
-            ctx.reply.assert_not_called()
-        else:
-            ctx.prevent_default.assert_called_once()
-            ctx.prevent_postorder.assert_called_once()
-            assert expected in ctx.reply.call_args.args[0].root[0].text
-        if expected == "12 度":
-            assert "1层 101室" in ctx.reply.call_args.args[0].root[0].text
-            assert query.call_count == 1
-            assert query.call_args.kwargs["deadline"] is not None
-        else:
-            query.assert_not_called()
+        ctx.prevent_default.assert_not_called()
+        ctx.reply.assert_not_called()
+        query.assert_not_called()
 
     asyncio.run(run())
 
@@ -755,12 +745,8 @@ def test_electricity_exchange_failure_reaches_qq_and_cli_without_token_rotation(
     harness.plugin.service = HardenedHenuPluginService(tmp_path)
 
     async def run():
-        listener = SafeIdentityCaptureListener()
-        listener.plugin = harness.plugin
-        ctx = harness.context(1)
-        ctx.event.text_message = "电费 示例苑12 101照明"
-        assert await listener._maybe_handle_electricity(ctx, is_group=False)
-        return ctx.reply.call_args.args[0].root[0].text
+        result = await harness.tool.call({"command": "electricity 示例苑12 101照明"}, harness.session, 1)
+        return result["reply_text"]
 
     qq_text = asyncio.run(run())
     monkeypatch.setattr(sys, "stdin", io.StringIO("示例苑12 101照明"))
