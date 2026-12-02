@@ -1057,18 +1057,19 @@ class HenuPluginService:
         from henu_plugin.qq_cards import card_chain
 
         replies = PendingReplies(path)
-        if result.get("candidates"):
-            self.electricity_choices.set((target, path, scope), result["candidates"])
         message = card_chain(result.get("reply_text") or result["msg"])
         delay = 1
-        for operation in (partial(replies.remember, ticket, result),
-                          partial(plugin.send_message, target[0], "person", target[1], message),
-                          partial(replies.remove, ticket)):
+        async def send():
+            await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
+            if result.get("candidates"):
+                self.electricity_choices.set((target, path, scope), result["candidates"])
+
+        for operation in (partial(replies.remember, ticket, result), send, partial(replies.remove, ticket)):
             while True:
                 try:
                     pending = operation()
                     if pending is not None:
-                        await asyncio.wait_for(pending, 20)
+                        await pending
                     break
                 except Exception as exc:
                     electricity_failure(exc)
@@ -1083,6 +1084,12 @@ class HenuPluginService:
             rows = PendingReplies(path).pending()
         except Exception as exc:
             electricity_failure(exc, registration=True)
+            async def retry():
+                await asyncio.sleep(1)
+                await self.recover_electricity(plugin)
+            task = create_background_task(plugin, retry())
+            self.electricity_queue.tasks.add(task)
+            task.add_done_callback(self.electricity_queue.tasks.discard)
             return
         for ticket, scope, address, target, result in rows:
             if result is None:

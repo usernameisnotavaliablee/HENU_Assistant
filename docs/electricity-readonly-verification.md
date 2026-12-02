@@ -250,4 +250,4 @@ printf '%s\n' '东苑25 534照明' | "$PY" -B -m campus_core.electricity_client 
 | 排队后重启，或 QQ 暂时掉线 | 恢复待查工单，已有读数直接回信。发送暂时失败后自动再试 |
 | 输错地址后回复「选第二个」 | 使用同一机器人、同一私聊最近一次候选的完整地址，包括表型和楼层 |
 
-复现长等待可运行 `HENU_TEST_ELECTRICITY_REAL_WAIT=1 python -m pytest -q tests/test_qq_unified_responses.py -k timeout_keeps_slot`。部署模型可用 `ops/evaluate_qq_agent.py` 的六个电费场景另测。实际 QQ 送达和简单问句的模型耗时留给部署端验收。如果 QQ 已收下消息但连接在确认前中断，重发可能产生两条相同结果。
+复现长等待可运行 `HENU_TEST_ELECTRICITY_REAL_WAIT=1 python -m pytest -q tests/test_qq_unified_responses.py -k timeout_keeps_slot`。部署模型可用 `ops/evaluate_qq_agent.py` 的六个电费场景另测。实际 QQ 送达和简单问句的模型耗时留给部署端验收。QQ Official 需要可主动发私聊的宿主。旧版发送方法会直接返回；仓库已有验证回执 ID 的[宿主适配说明](qq-live-acceptance-20261019.md#宿主主动发送空实现修正)。如果 QQ 已收下消息但连接在确认前中断，重发可能产生两条相同结果。

@@ -48,9 +48,13 @@ class ElectricityQueue:
     async def submit(self, plugin, key, target, query, defer, timeout, *, recovered=False):
         job = self.jobs.get(key)
         if job is not None:
-            if target not in job.recipients:
+            if job.recipients.get(target) is None:
                 try:
+                    was_inline = target in job.recipients
                     job.recipients[target] = defer()
+                    if was_inline and not job.result.done():
+                        # Now both turns get a receipt and the one durable ticket sends the reading.
+                        job.result.set_result(self._receipt(job))
                 except Exception as exc:
                     return failure(exc, registration=True)
             return self._receipt(job)
@@ -82,6 +86,8 @@ class ElectricityQueue:
             return await asyncio.shield(job.result)
         except asyncio.CancelledError:
             # The calling turn went away while the reading was in progress.
+            if job.recipients.get(target) is not None:
+                raise
             deliver = defer()
             if job.result.done():
                 task = create_background_task(plugin, deliver(job.result.result()))
@@ -104,7 +110,8 @@ class ElectricityQueue:
         for target in job.recipients:
             if result.get("success"):
                 self.cooldown.set((job.key, target), True)
-        job.result.set_result(result)
+        if not job.result.done():
+            job.result.set_result(result)
         sends = asyncio.gather(*(send(result) for send in job.recipients.values() if send))
         try:
             # A timed-out network thread still occupies its slot until it really exits.

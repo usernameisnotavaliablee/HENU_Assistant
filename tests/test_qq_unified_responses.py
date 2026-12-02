@@ -645,7 +645,6 @@ def test_twenty_people_share_one_read(harness, monkeypatch, tmp_path):
         try:
             receipts = await asyncio.gather(*(call(str(i), command) for i in range(1, 20)))
             assert all(r["queued"] for r in receipts)
-            assert (await call("甲", command))["queued"]
         finally:
             release.set()
         assert "12 度" in (await first)["reply_text"]
@@ -909,3 +908,27 @@ def test_model_double_calls_both_tools_and_shows_both_cards(harness, monkeypatch
         assert denied["error_code"] == "private_reply_required"
     asyncio.run(run())
     assert sorted(school_requests) == ["air", "lamp"]
+
+def test_repeat_of_inline_request_creates_one_recoverable_ticket(harness, monkeypatch, tmp_path):
+    from threading import Event
+    from henu_plugin.electricity_replies import PendingReplies
+    started, release = Event(), Event()
+    def school(path, address, **kwargs):
+        started.set()
+        assert release.wait(4)
+        return reading(address.number)
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+    async def run():
+        first = asyncio.create_task(call("甲", "electricity 东苑26 101照明"))
+        assert await asyncio.to_thread(started.wait, 1)
+        try:
+            duplicate = await call("甲", "electricity 东苑26 101照明")
+            assert duplicate["queued"] and (await first)["queued"]
+            journal = PendingReplies(tmp_path / "operator.json")
+            assert len(journal.pending()) == 1
+        finally:
+            release.set()
+        await asyncio.gather(*service.electricity_queue.tasks)
+        harness.plugin.send_message.assert_awaited_once()
+        assert journal.pending() == []
+    asyncio.run(run())
