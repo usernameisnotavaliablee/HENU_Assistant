@@ -1,10 +1,13 @@
 """FIFO electricity work and private replies on the plugin's event loop."""
 import asyncio
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 import time
+from threading import Lock
+
+from campus_core.electricity_client import ElectricityTimeout
 
 from henu_plugin.background import create_background_task
 from henu_plugin.cache import TTLCache
@@ -121,3 +124,43 @@ class ElectricityQueue:
             self.running.remove(job)
             self._advance()
         await sends
+
+class MeterReads:
+    """Share an official meter read with queries that were already waiting for it."""
+    def __init__(self):
+        self.lock = Lock()
+        self.entries = OrderedDict()
+
+    def read(self, scope, admitted, deadline, meter, operation):
+        key = (scope, meter)
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is not None and (entry[1] is None or entry[1] >= admitted):
+                future = entry[0]
+                owner = False
+            else:
+                future = Future()
+                self.entries[key] = (future, None)
+                self.entries.move_to_end(key)
+                owner = True
+        if not owner:
+            try:
+                return future.result(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                raise ElectricityTimeout("等待读表超时，请稍后再试。") from None
+        try:
+            result = operation()
+        except Exception as exc:
+            with self.lock:
+                self.entries.pop(key, None)
+                future.set_exception(exc)
+            raise
+        with self.lock:
+            self.entries[key] = (future, time.monotonic())
+            future.set_result(result)
+            if len(self.entries) > 256:
+                for previous, (_, finished) in self.entries.items():
+                    if finished is not None:
+                        del self.entries[previous]
+                        break
+        return result

@@ -35,7 +35,7 @@ def test_access_denied_does_not_trigger_refresh(monkeypatch, tmp_path):
                     '"businesstype":"b","session_id":"sess"}' % (ORIGIN + "/CloudPayment/bill/selectPayProject.do"),
                     encoding="utf-8")
     path.chmod(0o600)
-    monkeypatch.setattr(ec, "_query_once", lambda context, address, deadline, on_meter_error: (_ for _ in ()).throw(
+    monkeypatch.setattr(ec, "_query_once", lambda context, address, deadline, on_meter_error, read_meter: (_ for _ in ()).throw(
         ElectricityAccessDenied("云缴费暂未允许选房或查询。")))
     monkeypatch.setattr(ec, "refresh_saved", lambda p: pytest.fail("受限不应触发换票"))
     with pytest.raises(ElectricityAccessDenied):
@@ -355,7 +355,7 @@ def test_parallel_rooms_share_one_renewal_and_keep_reimport(monkeypatch, tmp_pat
     resume = Event()
     renewals = []
 
-    def query(context, address, deadline, on_meter_error):
+    def query(context, address, deadline, on_meter_error, read_meter):
         if context["session_id"] == "old":
             both_expired.wait(3)
             raise ec.ElectricityAuthError("过期")
@@ -448,3 +448,27 @@ def test_partial_403_keeps_other_reading():
     with httpx.Client(transport=httpx.MockTransport(school)) as http:
         result = ec.query_address(http, "东苑26 638", context=context)
     assert result[0]["quantity"] == 12 and "403" in result[1]["error"]
+
+
+def test_meter_keys_use_verified_directory_and_waiting_read_window():
+    import time
+    from unittest.mock import Mock
+    from campus_core import electricity_client as ec
+    from henu_plugin.electricity_queue import MeterReads
+
+    ctx = {"directory": [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+                          "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    def key(text):
+        return ec.meter_job_key(ctx, ec.parse_meter_text(text))
+    assert key("东苑26 638照明") == key("东苑26638照明")
+    assert key("东苑26 638") == key("东苑26 638空调和照明")
+    assert key("东苑26 638照明") != key("东苑26 638空调")
+
+    reads = MeterReads()
+    school = Mock(side_effect=[12, 13, 14])
+    before = time.monotonic()
+    for _ in range(2):
+        assert reads.read("account-project-a", before, before + 10, "lamp", school) == 12
+    assert reads.read("account-project-a", time.monotonic(), before + 10, "lamp", school) == 13
+    assert reads.read("account-project-b", before, before + 10, "lamp", school) == 14
+    assert school.call_count == 3

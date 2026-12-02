@@ -335,7 +335,7 @@ def validate_context(context: object) -> None:
     _session_headers(context["cookie"] or "SESSION=expired", context["referer"])
 
 
-def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict, on_meter_error=str) -> list[dict]:
+def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict, on_meter_error=str, read_meter=None) -> list[dict]:
     """用官方目录定位电表，逐表返回读数或脱敏错误。"""
     if not isinstance(address, (str, MeterAddress)) and (
         not isinstance(address, dict)
@@ -383,7 +383,8 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             "room": meter.room, "meter": meter.kind, "label": meter.label,
         }
         try:
-            reading = query_balance(http, room_ref, cookie=_cookie_for(http, ROOM_STATE), referer=context["referer"])
+            read = partial(query_balance, http, room_ref, cookie=_cookie_for(http, ROOM_STATE), referer=context["referer"])
+            reading = read() if read_meter is None else read_meter(meter.roomverify, read)
             if reading.quantity is None:
                 raise ElectricityProtocolError("云缴费未返回该表电量。")
         except (ElectricityNetworkError, ElectricityProtocolError, ElectricityAccessDenied) as exc:
@@ -512,9 +513,9 @@ def _http_client(deadline: float | None) -> httpx.Client:
     return httpx.Client(timeout=12, trust_env=False, event_hooks={"request": [apply_budget]})
 
 
-def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None, on_meter_error=str) -> tuple[list[dict], dict]:
+def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None, on_meter_error=str, read_meter=None) -> tuple[list[dict], dict]:
     with _http_client(deadline) as http:
-        outcomes = query_address(http, address, context=context, on_meter_error=on_meter_error)
+        outcomes = query_address(http, address, context=context, on_meter_error=on_meter_error, read_meter=read_meter)
         return outcomes, _cookie_snapshot(http)
 
 
@@ -527,6 +528,18 @@ def _scope(context: dict) -> str:
     owner = context.get("user_id") or context.get("login_name") or context.get("session_id") or _legacy_owner(context)
     fields = (owner, *(context.get(k) for k in sorted(PROJECT_FIELDS)))
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def meter_job_key(context, address):
+    if "directory" in context:
+        directory = _imported_directory(context["directory"], _area_aliases())
+        try:
+            meters = resolve_meter_text(directory, address)
+        except MeterLookupError:
+            pass  # The normal query returns the actionable choices.
+        else:
+            return tuple(meters)
+    return address
 
 
 def saved_scope(path: Path) -> str:
@@ -554,7 +567,7 @@ _RENEWAL_ERRORS = {kind.__name__: kind for kind in (
 
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
                 deadline: float | None = None, expected_scope: str | None = None,
-                on_meter_error=str) -> list[dict]:
+                on_meter_error=str, read_meter=None) -> list[dict]:
     """用私有上下文文件查询；会话过期时先 pay.do 换票重试一次，有读数时回写 Cookie。"""
     if isinstance(address, str):
         try:
@@ -569,7 +582,7 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
         if expected_scope is not None and _scope(context) != expected_scope:
             raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
     try:
-        outcomes, cookies = _query_once(context, address, deadline, on_meter_error)
+        outcomes, cookies = _query_once(context, address, deadline, on_meter_error, read_meter)
     except ElectricityAuthError:
         if not auto_refresh or not context.get("session_id"):
             raise
@@ -597,7 +610,7 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                     raise
                 atomic_write_json(receipt_path, receipt)
             context = _load_context(path)
-        outcomes, cookies = _query_once(context, address, deadline, on_meter_error)
+        outcomes, cookies = _query_once(context, address, deadline, on_meter_error, read_meter)
     old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
     if cookies.get("cookie") and cookies != old_cookies and any("error" not in item for item in outcomes):
         with file_transaction(path, timeout=_seconds_left(deadline, 30)):

@@ -21,7 +21,7 @@ from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure
-from henu_plugin.electricity_queue import ElectricityQueue
+from henu_plugin.electricity_queue import ElectricityQueue, MeterReads
 from henu_plugin.electricity_replies import PendingReplies
 from henu_plugin.background import create_background_task
 from henu_plugin.cache import (
@@ -169,6 +169,7 @@ class HenuPluginService:
     def __init__(self, base_dir: Path):
         self.base_dir = base_dir
         self.electricity_queue = ElectricityQueue()
+        self.electricity_meter_reads = MeterReads()
         self.electricity_choices = TTLCache(default_ttl=600)
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
@@ -1020,7 +1021,8 @@ class HenuPluginService:
             path = _electricity_context_path()
             if path is None:
                 raise electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。")
-            scope = await asyncio.to_thread(electricity_client.saved_scope, path)
+            context = await asyncio.to_thread(electricity_client._load_context, path)
+            scope = electricity_client._scope(context)
             choice_key = (target, path, scope)
             text = spec.params["text"]
             if text.startswith("select "):
@@ -1030,27 +1032,28 @@ class HenuPluginService:
                     return {"success": False, "msg": "当前私聊没有这个候选，请重新提供宿舍地址。"}
                 text = choices[int(index) - 1]["command_text"]
             address = electricity_client.parse_meter_text(text)
+            key = await asyncio.to_thread(electricity_client.meter_job_key, context, address)
             self.electricity_choices.delete(choice_key)
         except electricity_client.MeterLookupError as exc:
             return {"success": False, "msg": str(exc)}
         except Exception as exc:
             return electricity_failure(exc)
 
-        result = await self._submit_electricity(plugin, path, scope, address, target)
+        result = await self._submit_electricity(plugin, path, scope, address, target, key=key)
         if result.get("candidates"):
             self.electricity_choices.set(choice_key, result["candidates"])
         return self._cli_result(spec, result.copy(), redact_cli_command(spec.raw))
 
-    async def _submit_electricity(self, plugin, path, scope, address, target, *, ticket=None):
+    async def _submit_electricity(self, plugin, path, scope, address, target, *, ticket=None, key=None):
         replies = PendingReplies(path)
 
         def defer():
             number = ticket if ticket is not None else replies.add(scope, address, target)
             return partial(self._deliver_electricity, plugin, path, scope, target, number)
 
-        query = partial(self._electricity_query, {}, address=address, path=path, scope=scope)
+        query = partial(self._electricity_query, {}, address=address, path=path, scope=scope, admitted=time.monotonic())
         return await self.electricity_queue.submit(
-            plugin, (path, scope, address), target, query, defer, _ELECTRICITY_QUERY_SECONDS,
+            plugin, (path, scope, key or address), target, query, defer, _ELECTRICITY_QUERY_SECONDS,
             recovered=ticket is not None)
 
     async def _deliver_electricity(self, plugin, path, scope, target, ticket, result):
@@ -1099,12 +1102,14 @@ class HenuPluginService:
                 self.electricity_queue.tasks.add(task)
                 task.add_done_callback(self.electricity_queue.tasks.discard)
 
-    def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None):
+    def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, admitted=None):
         path = path or _electricity_context_path()
         if path is None:
             return electricity_failure(electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。"))
         try:
             kwargs = {"expected_scope": scope} if scope is not None else {}
+            if admitted is not None:
+                kwargs["read_meter"] = partial(self.electricity_meter_reads.read, (path, scope), admitted, deadline)
             outcomes = electricity_client.query_saved(
                 path, address or _text(params.get("text")), deadline=deadline, **kwargs,
                 on_meter_error=lambda exc: electricity_failure(exc)["reply_text"])
