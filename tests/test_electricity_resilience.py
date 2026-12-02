@@ -472,3 +472,34 @@ def test_meter_keys_use_verified_directory_and_waiting_read_window():
     assert reads.read("account-project-a", time.monotonic(), before + 10, "lamp", school) == 13
     assert reads.read("account-project-b", before, before + 10, "lamp", school) == 14
     assert school.call_count == 3
+
+
+def test_failed_renewal_is_shared_by_two_processes(tmp_path, monkeypatch):
+    import multiprocessing
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("uses fork to share the simulated upstream")
+    mp = multiprocessing.get_context("fork")
+    barrier, attempts = mp.Barrier(2), mp.Value("i", 0)
+    path = tmp_path / "ctx"
+    atomic_write_json(path, {**_context(), "session_id": "old"})
+    def query(*args):
+        barrier.wait(4)
+        raise ec.ElectricityExpiredError("过期")
+    def renew(*args, **kwargs):
+        with attempts.get_lock():
+            attempts.value += 1
+        raise ec.ElectricityNetworkError("暂时断网")
+    monkeypatch.setattr(ec, "_query_once", query)
+    monkeypatch.setattr(ec, "refresh_saved", renew)
+    def work():
+        with pytest.raises(ec.ElectricityNetworkError):
+            ec.query_saved(path, "东苑26 101")
+    jobs = [mp.Process(target=work) for _ in range(2)]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join(6)
+        assert job.exitcode == 0
+    assert attempts.value == 1

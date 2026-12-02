@@ -932,3 +932,40 @@ def test_repeat_of_inline_request_creates_one_recoverable_ticket(harness, monkey
         harness.plugin.send_message.assert_awaited_once()
         assert journal.pending() == []
     asyncio.run(run())
+
+
+def test_recovery_waits_for_journal_and_candidates_wait_for_qq(harness, monkeypatch, tmp_path):
+    from campus_core import electricity_client as ec
+    from henu_plugin.electricity_replies import PendingReplies
+
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, Mock())
+    path = tmp_path / "operator.json"
+    scope, journal = ec.saved_scope(path), PendingReplies(path)
+    target = ("bot", "甲")
+    ticket = journal.add(scope, ec.parse_meter_text("东苑26 101"), target)
+    new = [{"command_text": "东苑26 102"}]
+    previous = [{"command_text": "东苑26 101"}]
+    result = {"candidates": new, "reply_text": "请选择宿舍"}
+    journal.remember(ticket, result)
+    journal.path.chmod(0o644)
+
+    async def run():
+        first_send = asyncio.Event()
+        async def send(*args):
+            if not first_send.is_set():
+                first_send.set()
+                raise ConnectionError("fixture")
+        harness.plugin.send_message.side_effect = send
+        key = (target, path, scope)
+        service.electricity_choices.set(key, previous)
+        with journal.connect() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            await service.recover_electricity(harness.plugin)
+            assert service.electricity_queue.tasks
+        await asyncio.wait_for(first_send.wait(), 3)
+        assert service.electricity_choices.get(key) == previous
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+        assert service.electricity_choices.get(key) == new
+    asyncio.run(run())
+    assert not journal.pending() and journal.path.stat().st_mode & 0o777 == 0o600
