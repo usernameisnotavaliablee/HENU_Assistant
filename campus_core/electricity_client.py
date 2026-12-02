@@ -504,6 +504,10 @@ def _query_once(context: dict, address: dict | MeterAddress, deadline: float | N
         return outcomes, _cookie_snapshot(http)
 
 
+def _account_project(context: dict) -> tuple:
+    return tuple(context.get(k) for k in ("user_id", "login_name", "schoolcode", "payProId", "businesstype"))
+
+
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
                 deadline: float | None = None) -> list[dict]:
     """用私有上下文文件查询；会话过期时先 pay.do 换票重试一次，有读数时回写 Cookie。"""
@@ -512,23 +516,31 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
             address = parse_meter_text(address)
         except MeterLookupError as exc:
             raise ElectricityLookupError(str(exc)) from None
-    # 整个读-改-写放进文件锁，避免把其它进程轮换出的 token/session 覆盖回旧值。
+    # 读取时避开尚未完成的续期，普通网络查询期间不占锁。
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
         context = _load_context(path)
-        try:
-            outcomes, cookie = _query_once(context, address, deadline)
-        except ElectricityAuthError:
-            if not auto_refresh or not context.get("session_id"):
-                raise
-            report = refresh_saved(path, deadline=deadline)
-            if not report["recognized"]:
-                if not report.get("session_expired") and report.get("reason"):
-                    raise ElectricityProtocolError(report["reason"]) from None
-                raise
+    try:
+        outcomes, cookies = _query_once(context, address, deadline)
+    except ElectricityAuthError:
+        if not auto_refresh or not context.get("session_id"):
+            raise
+        with file_transaction(path, timeout=_seconds_left(deadline, 30)):
+            current = _load_context(path)
+            if _account_project(current) != _account_project(context):
+                raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。") from None
+            if current == context:
+                report = refresh_saved(path, deadline=deadline)
+                if not report["recognized"]:
+                    if not report.get("session_expired") and report.get("reason"):
+                        raise ElectricityProtocolError(report["reason"]) from None
+                    raise
             context = _load_context(path)
-            outcomes, cookie = _query_once(context, address, deadline)
-        if cookie != {k: context[k] for k in ("cookie", "cookie_jar") if k in context} and any("error" not in item for item in outcomes):
-            _save_cookies(path, context, cookie)
+        outcomes, cookies = _query_once(context, address, deadline)
+    old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
+    if cookies != old_cookies and any("error" not in item for item in outcomes):
+        with file_transaction(path, timeout=_seconds_left(deadline, 30)):
+            if _load_context(path) == context:
+                _save_cookies(path, context, cookies)
     return outcomes
 
 

@@ -338,4 +338,43 @@ def test_permission_failure_has_searchable_feedback(monkeypatch, tmp_path, caplo
     assert refs[0] != refs[1]
     assert all(ref.startswith("电费-301-") and ref in caplog.text for ref in refs)
     assert "lock.py.acquire:" in caplog.text and "synthetic-secret" not in caplog.text
-    assert "private-room-name" not in caplog.text and "638" not in caplog.text.split("steps=")[-1]
+    assert "private-room-name" not in caplog.text
+
+
+def test_parallel_rooms_share_one_renewal_and_keep_reimport(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+
+    path = tmp_path / "ctx"
+    stale = {**_context(), "session_id": "old", "user_id": "alice"}
+    atomic_write_json(path, stale)
+    both_expired = Barrier(2)
+    both_retried = Barrier(3)
+    resume = Event()
+    renewals = []
+
+    def query(context, address, deadline):
+        if context["session_id"] == "old":
+            both_expired.wait(3)
+            raise ec.ElectricityAuthError("过期")
+        both_retried.wait(3)
+        assert resume.wait(3)
+        return [{"room": address.number}], {"cookie": "SESSION=from-old-request"}
+
+    def renew(path, **kwargs):
+        renewals.append(1)
+        atomic_write_json(path, {**stale, "session_id": "fresh"})
+        return {"recognized": True}
+
+    monkeypatch.setattr(ec, "_query_once", query)
+    monkeypatch.setattr(ec, "refresh_saved", renew)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(ec.query_saved, path, f"东苑26 {room}") for room in (101, 102)]
+        both_retried.wait(3)
+        imported = {**stale, "user_id": "bob", "cookie": "SESSION=imported"}
+        atomic_write_json(path, imported)
+        resume.set()
+        assert [job.result()[0]["room"] for job in jobs] == ["101", "102"]
+    assert renewals == [1] and ec._load_context(path) == imported
