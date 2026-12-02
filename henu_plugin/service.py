@@ -22,6 +22,8 @@ from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure
 from henu_plugin.electricity_queue import ElectricityQueue
+from henu_plugin.electricity_replies import PendingReplies
+from henu_plugin.background import create_background_task
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
     LIBRARY_QUERY_CACHE,
@@ -1007,8 +1009,6 @@ class HenuPluginService:
         )
 
     async def run_electricity_cli(self, spec, session, identity_hint, *, plugin, bot):
-        from henu_plugin.qq_cards import card_chain
-
         identity = self._resolve_identity(session, identity_hint)
         if identity.launcher_type != "person":
             return {"success": False, "error_code": "private_reply_required", "msg": "请在私聊中查询电量。"}
@@ -1035,23 +1035,61 @@ class HenuPluginService:
         except Exception as exc:
             return electricity_failure(exc)
 
-        def remember(result):
-            if result.get("candidates"):
-                self.electricity_choices.set(choice_key, result["candidates"])
-
-        async def deliver(result):
-            remember(result)
-            message = result.get("reply_text") or result["msg"]
-            try:
-                await plugin.send_message(bot, "person", target[1], card_chain(message))
-            except Exception as exc:
-                electricity_failure(exc)
-
-        query = partial(self._electricity_query, spec.params, address=address, path=path, scope=scope)
-        result = await self.electricity_queue.submit(
-            plugin, (path, scope, address), target, query, deliver, _ELECTRICITY_QUERY_SECONDS)
-        remember(result)
+        result = await self._submit_electricity(plugin, path, scope, address, target)
+        if result.get("candidates"):
+            self.electricity_choices.set(choice_key, result["candidates"])
         return self._cli_result(spec, result.copy(), redact_cli_command(spec.raw))
+
+    async def _submit_electricity(self, plugin, path, scope, address, target, *, ticket=None):
+        replies = PendingReplies(path)
+
+        def defer():
+            number = ticket if ticket is not None else replies.add(scope, address, target)
+            return partial(self._deliver_electricity, plugin, path, scope, target, number)
+
+        query = partial(self._electricity_query, {}, address=address, path=path, scope=scope)
+        return await self.electricity_queue.submit(
+            plugin, (path, scope, address), target, query, defer, _ELECTRICITY_QUERY_SECONDS,
+            recovered=ticket is not None)
+
+    async def _deliver_electricity(self, plugin, path, scope, target, ticket, result):
+        from henu_plugin.qq_cards import card_chain
+
+        replies = PendingReplies(path)
+        if result.get("candidates"):
+            self.electricity_choices.set((target, path, scope), result["candidates"])
+        message = card_chain(result.get("reply_text") or result["msg"])
+        delay = 1
+        for operation in (partial(replies.remember, ticket, result),
+                          partial(plugin.send_message, target[0], "person", target[1], message),
+                          partial(replies.remove, ticket)):
+            while True:
+                try:
+                    pending = operation()
+                    if pending is not None:
+                        await asyncio.wait_for(pending, 20)
+                    break
+                except Exception as exc:
+                    electricity_failure(exc)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 60)
+
+    async def recover_electricity(self, plugin):
+        path = _electricity_context_path()
+        if path is None:
+            return
+        try:
+            rows = PendingReplies(path).pending()
+        except Exception as exc:
+            electricity_failure(exc, registration=True)
+            return
+        for ticket, scope, address, target, result in rows:
+            if result is None:
+                await self._submit_electricity(plugin, path, scope, address, target, ticket=ticket)
+            else:
+                task = create_background_task(plugin, self._deliver_electricity(plugin, path, scope, target, ticket, result))
+                self.electricity_queue.tasks.add(task)
+                task.add_done_callback(self.electricity_queue.tasks.discard)
 
     def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None):
         path = path or _electricity_context_path()

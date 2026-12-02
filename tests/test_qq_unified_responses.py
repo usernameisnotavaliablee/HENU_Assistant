@@ -660,22 +660,24 @@ def test_twenty_people_share_one_read(harness, monkeypatch, tmp_path):
 def test_timeout_keeps_slot_and_waiting_has_own_budget(harness, monkeypatch, tmp_path):
     from threading import Event
     from henu_plugin import service as service_module
+    import os
     import time
+    timeout = 20.0 if os.getenv("HENU_TEST_ELECTRICITY_REAL_WAIT") == "1" else 0.1
     release = Event()
     def query(path, address, deadline, **kwargs):
         if address.number == "101":
-            assert release.wait(5)
+            assert release.wait(2 * timeout + 5)
         else:
-            assert deadline - time.monotonic() > 0.04
+            assert deadline - time.monotonic() > timeout / 3
         return reading(address.number)
-    monkeypatch.setattr(service_module, "_ELECTRICITY_QUERY_SECONDS", 0.10)
+    monkeypatch.setattr(service_module, "_ELECTRICITY_QUERY_SECONDS", timeout)
     service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
     async def run():
         expired = await call("甲", "electricity 东苑26 101")
         assert expired["error_code"] == "electricity_timeout"
         next_room = await call("乙", "electricity 东苑26 102")
         assert next_room["queued"]
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(timeout + 0.05)
         harness.plugin.send_message.assert_not_awaited()
         release.set()
         await asyncio.gather(*service.electricity_queue.tasks)
@@ -802,3 +804,55 @@ def test_electricity_exchange_failure_reaches_qq_and_cli_without_token_rotation(
         if status is not None:
             assert f"HTTP {status}" in text
         assert "synthetic-" not in text
+
+
+def test_restart_sends_saved_result_and_resumes_waiting_room(harness, monkeypatch, tmp_path):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+
+    school = Mock(side_effect=lambda path, address, **kwargs: reading(address.number))
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    scope, journal = saved_scope(path), PendingReplies(path)
+    journal.add(scope, parse_meter_text("东苑26 101照明"), ("bot-a", "甲"))
+    ticket = journal.add(scope, parse_meter_text("东苑26 102照明"), ("bot-b", "乙"))
+    journal.remember(ticket, {"success": True, "reply_text": "102室，剩余 6 度"})
+    failed = False
+    sent = {}
+    async def deliver(bot, kind, user, chain):
+        nonlocal failed
+        if user == "甲" and not failed:
+            failed = True
+            raise ConnectionError("QQ disconnected")
+        sent[bot, kind, user] = chain.root[0].text
+    harness.plugin.send_message.side_effect = deliver
+
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        await asyncio.gather(*service.electricity_queue.tasks)
+    asyncio.run(run())
+    assert failed and school.call_count == 1 and journal.pending() == []
+    assert "101室" in sent["bot-a", "person", "甲"]
+    assert "6 度" in sent["bot-b", "person", "乙"]
+    assert journal.path.stat().st_mode & 0o777 == 0o600
+
+
+def test_private_choices_only_reuse_that_users_selected_room(harness, monkeypatch, tmp_path):
+    from campus_core.electricity_client import ElectricityLookupError
+    from campus_core.electricity_meter import LookupCandidate, parse_meter_text
+    returned = []
+    def query(path, address, **kwargs):
+        returned.append(address)
+        if address.place == "错苑":
+            raise ElectricityLookupError("你想查哪间？", (
+                LookupCandidate("示例", "东苑26", "101", "东苑26 101照明 --floor 1"),
+                LookupCandidate("示例", "东苑26", "102", "东苑26 102照明 --floor 2")))
+        return reading(address.number)
+    _, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+    async def run():
+        bad = await call("甲", "electricity 错苑26 100照明")
+        assert "2. 电费 东苑26 102照明 --floor 2" in bad["reply_text"]
+        assert "当前私聊没有这个候选" in (await call("乙", "electricity select 2"))["reply_text"]
+        assert "102室" in (await call("甲", "electricity select 2"))["reply_text"]
+    asyncio.run(run())
+    assert returned == [parse_meter_text("错苑26 100照明"), parse_meter_text("东苑26 102照明 --floor 2")]

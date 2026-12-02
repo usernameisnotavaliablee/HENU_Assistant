@@ -45,21 +45,30 @@ class ElectricityQueue:
             text = f"已排队，前面还有 {ahead} 笔查询。查到后我会发给你。"
         return {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
 
-    async def submit(self, plugin, key, target, query, deliver, timeout):
+    async def submit(self, plugin, key, target, query, defer, timeout, *, recovered=False):
         job = self.jobs.get(key)
         if job is not None:
-            job.recipients.setdefault(target, deliver)
+            if target not in job.recipients:
+                try:
+                    job.recipients[target] = defer()
+                except Exception as exc:
+                    return failure(exc, registration=True)
             return self._receipt(job)
-        if self.cooldown.get((key, target)):
+        if not recovered and self.cooldown.get((key, target)):
             return {"success": False, "msg": "这块表刚查过，请 10 秒后再试。"}
-        if len(self.running) >= self.workers and len(self.waiting) >= self.capacity:
+        if not recovered and len(self.running) >= self.workers and len(self.waiting) >= self.capacity:
             return failure(RuntimeError("queue full"), registration=True)
 
         loop = asyncio.get_running_loop()
-        inline = len(self.running) < self.workers and not self.waiting
-        job = Job(key, asyncio.Event(), loop.create_future(), {target: None if inline else deliver})
+        inline = not recovered and len(self.running) < self.workers and not self.waiting
+        job = Job(key, asyncio.Event(), loop.create_future())
         try:
             task = create_background_task(plugin, self._run(job, query, timeout))
+            try:
+                job.recipients[target] = None if inline else defer()
+            except Exception:
+                task.cancel()
+                raise
         except Exception as exc:
             return failure(exc, registration=True)
         self.tasks.add(task)
@@ -73,7 +82,13 @@ class ElectricityQueue:
             return await asyncio.shield(job.result)
         except asyncio.CancelledError:
             # The calling turn went away while the reading was in progress.
-            job.recipients[target] = deliver
+            deliver = defer()
+            if job.result.done():
+                task = create_background_task(plugin, deliver(job.result.result()))
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
+            else:
+                job.recipients[target] = deliver
             raise
 
     async def _run(self, job, query, timeout):

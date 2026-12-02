@@ -10,6 +10,7 @@ from henu_plugin.hardened_service import HardenedHenuPluginService
 class HenuAssistantPlugin(BasePlugin):
     async def initialize(self) -> None:
         self.service = HardenedHenuPluginService(Path(__file__).resolve().parent)
+        await self.service.recover_electricity(self)
         from henu_plugin.custom_events import CustomEvents
         self.custom_events = CustomEvents(self)
         self.custom_events.start()
