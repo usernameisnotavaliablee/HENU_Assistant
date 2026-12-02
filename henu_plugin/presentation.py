@@ -22,6 +22,7 @@ class ResultCard:
     selection: dict | None = None
     fallback: Card | None = None
     image_only: bool = False
+    electricity_choices: tuple | None = None
 
 
 @dataclass
@@ -131,6 +132,8 @@ class Presentations:
                 variants[campus] = availability_card(result, campus=campus)
         entry.cards[ref] = ResultCard(card, variants, image, selection, result_card({**rendered, '_qq_seat_image': False}) if image else card,
                                     image_only=bool(image and (cli.get('resolved_tool') or result.get('_resolved_tool_name')) == 'library_query'))
+        if result.get("_electricity_choice_key") and result.get("candidates"):
+            entry.cards[ref].electricity_choices = (result["_electricity_choice_key"], result["candidates"])
         self.requests.move_to_end(key)
         while len(entry.cards) > 32:
             del entry.cards[next(iter(entry.cards))]
@@ -173,6 +176,8 @@ class Presentations:
                 seats.append(ref)
             if asset.image_only and asset.image and not (failed_images and ref in failed_images):
                 continue
+            if asset.electricity_choices and any(entry.cards[r].electricity_choices for r in seen if r != ref):
+                raise ValueError("multiple_electricity_choices")
             parts = card.pages()
             if len(parts) > 1 and continuation_at is None:
                 continuation_at = len(chosen)

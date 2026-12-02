@@ -744,6 +744,7 @@ async def stage_card(plugin: Any, session: Any, query_id: int, result: dict) -> 
             pages = cache(plugin).stage(key, query_id, result_id, result_card(result).pages())
         await proxy.set_query_var("_henu_card", {
             "owner": list(key), "page": pages[0],
+            "electricity_choice_ref": result.get("display_ref") if result.get("_electricity_choice_key") else None,
             "authoritative": authoritative,
             # Exact menu shortcuts read page directly. Read results, including a
             # failed subquery, leave room for synthesis and necessary followups.
@@ -787,6 +788,15 @@ async def _finish_card(ctx, plugin, owner, text):
             await setter('_henu_card', None)
             await setter('_henu_presentation', None)
         return bool(protected)
+
+
+def _activate_room_choice(plugin, owner, query_id, ref):
+    if ref and owner[1] == "person":
+        from henu_plugin.presentation import presentations
+        choice = presentations(plugin).asset(owner, query_id, ref).electricity_choices
+        if choice and choice[0][0] == (owner[0], owner[3]):
+            key, candidates = choice
+            plugin.service.electricity_choices.set(key, candidates)
 
 
 async def _deliver_presentation(ctx, plugin, owner):
@@ -847,6 +857,8 @@ async def _deliver_presentation(ctx, plugin, owner):
                 set_card_reply(ctx.event, page)
                 cache(plugin).put(owner, [page])
                 return
+        for selected in plan["arrangement"]["cards"]:
+            _activate_room_choice(plugin, owner, ctx.query_id, selected["ref"])
         # A newer request may publish a confirmation while the image is in
         # flight. Only clear the old paging entry this read actually saw.
         if pages or plan.get('more') or cache(plugin).entries.get(owner) is previous_pages:
@@ -874,6 +886,17 @@ async def present_card(ctx, *, plugin: Any = None):
         if owner is None or card.get("owner") != list(owner):
             return
         answer = str(getattr(ctx.event, "response_text", "") or "").strip()
+        ref = card.get("electricity_choice_ref")
+        if ref and plugin is not None:
+            # Without an explicit card selection, show the official list alongside the agent's answer.
+            from henu_plugin.presentation import presentations
+            official = presentations(plugin).asset(owner, ctx.query_id, ref).card.pages()[0]
+            pages = agent_answer_pages(answer) if answer else []
+            if pages and official not in pages:
+                await ctx.reply(card_chain(pages[0]))
+            if not await _finish_card(ctx, plugin, owner, official):
+                _activate_room_choice(plugin, owner, ctx.query_id, ref)
+            return
         pages = agent_answer_pages(answer) if card.get('prefer_agent') and answer else [card['page']]
         protected = await _finish_card(ctx, plugin, owner, pages[0])
         if not protected and plugin is not None and card.get('prefer_agent') and answer:

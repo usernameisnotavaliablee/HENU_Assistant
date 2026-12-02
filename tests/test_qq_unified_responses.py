@@ -851,6 +851,7 @@ def test_private_choices_only_reuse_that_users_selected_room(harness, monkeypatc
     async def run():
         bad = await call("甲", "electricity 错苑26 100照明")
         assert "2. 电费 东苑26 102照明 --floor 2" in bad["reply_text"]
+        await harness.listener.present(harness.context(1, sender="甲"))
         assert "当前私聊没有这个候选" in (await call("乙", "electricity select 2"))["reply_text"]
         assert "102室" in (await call("甲", "electricity select 2"))["reply_text"]
     asyncio.run(run())
@@ -969,3 +970,30 @@ def test_recovery_waits_for_journal_and_candidates_wait_for_qq(harness, monkeypa
         assert service.electricity_choices.get(key) == new
     asyncio.run(run())
     assert not journal.pending() and journal.path.stat().st_mode & 0o777 == 0o600
+
+
+def test_select_uses_only_the_card_actually_shown(harness, monkeypatch, tmp_path):
+    from campus_core.electricity_client import ElectricityLookupError
+    from campus_core.electricity_meter import LookupCandidate
+    seen = []
+    def query(path, address, **kwargs):
+        seen.append(address.number)
+        if address.place == "错苑":
+            candidate = LookupCandidate("金明", "东苑26", address.number, f"东苑26 {address.number}照明")
+            raise ElectricityLookupError("请选择宿舍", (candidate,))
+        return reading(address.number)
+    electricity_harness(harness, monkeypatch, tmp_path, query)
+    async def run():
+        async def call(command, turn=1):
+            return await harness.tool.call({"command": "electricity " + command}, harness.session, turn)
+        first = await call("错苑26 101")
+        second = await call("错苑26 102")
+        selected = await harness.presenter.call({"cards": [{"ref": first["display_ref"]}]}, harness.session, 1)
+        assert selected["success"] and first["display_ref"] != second["display_ref"]
+        ctx = harness.context(1)
+        await harness.listener.present(ctx)
+        text = ctx.event.reply[0]["text"]
+        assert "101" in text and "102" not in text
+        assert "101室" in (await call("select 1", 2))["reply_text"]
+    asyncio.run(run())
+    assert seen == ["101", "102", "101"]

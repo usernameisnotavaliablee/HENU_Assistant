@@ -31,6 +31,7 @@ class HenuPresent(Tool):
                 'request_superseded': '本轮选座已被后续查询替代，不要重放旧引用；说明以最新查询结果为准，不猜测新条件。',
                 'too_many_pages': '组合结果超过20页，请缩小查询范围，不能声称完整展示。',
                 'too_many_messages': '卡片与座位图过多，请分开查询，不省略用户需要的结果。',
+                'multiple_electricity_choices': '一次只展示一张待选宿舍清单，避免同一编号指向两间宿舍。',
                 'invalid_campus': 'campus仅用于library locations整表；seats已限定实际区域，不传campus。',
             }
             return {'success': False, 'error_code': str(exc), 'llm_hint': hints.get(str(exc), '只引用当前轮display_ref；请按error_code核对选择，必要时重新查询。')}

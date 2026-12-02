@@ -278,6 +278,7 @@ class BaseHenuTool(Tool):
         result.pop("_resolved_tool_name", None)
         result.pop("_effective_params", None)
         result.pop("_qq_seat_map", None)
+        result.pop("_electricity_choice_key", None)
 
     def _normalize_for_qq_delivery(self, result: Any) -> None:
         if not isinstance(result, dict):

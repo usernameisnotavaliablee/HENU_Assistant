@@ -1033,16 +1033,16 @@ class HenuPluginService:
                 text = choices[int(index) - 1]["command_text"]
             address = electricity_client.parse_meter_text(text)
             key = await asyncio.to_thread(electricity_client.meter_job_key, context, address)
-            self.electricity_choices.delete(choice_key)
         except electricity_client.MeterLookupError as exc:
             return {"success": False, "msg": str(exc)}
         except Exception as exc:
             return electricity_failure(exc)
 
         result = await self._submit_electricity(plugin, path, scope, address, target, key=key)
+        result = result.copy()
         if result.get("candidates"):
-            self.electricity_choices.set(choice_key, result["candidates"])
-        return self._cli_result(spec, result.copy(), redact_cli_command(spec.raw))
+            result["_electricity_choice_key"] = choice_key
+        return self._cli_result(spec, result, redact_cli_command(spec.raw))
 
     async def _submit_electricity(self, plugin, path, scope, address, target, *, ticket=None, key=None):
         replies = PendingReplies(path)
