@@ -228,7 +228,7 @@ def build_help_payload(topic: str) -> dict[str, Any]:
         return {
             "topic": normalized,
             "summary": "只读查询宿舍空调、照明剩余电量，使用管理员导入的云缴费登录态。",
-            "commands": ["electricity <园区楼号 房号>[空调|照明] [--floor 楼层号]"],
+            "commands": ["electricity <园区楼号 房号>[空调|照明] [--floor 楼层号]", "electricity select <本私聊候选编号>"],
             "examples": ["electricity 东苑26 638", "electricity 东苑26638照明", "electricity 顺河15345空调"],
             "tips": ["金明和明伦已确认分表的楼栋默认查双表。龙子湖查官方目录的单项读数，表型待确认。",
                      "已确认分表的楼栋支持楼号接房号，例如 26638。",

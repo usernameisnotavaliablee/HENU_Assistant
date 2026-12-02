@@ -74,7 +74,14 @@ class HenuCli(BaseHenuTool):
             service = getattr(self.plugin, "service", None)
             if service is None:
                 return {"success": False, "msg": "插件服务未初始化"}
-            result = await service.run_electricity_cli(spec, session, identity_hint)
+            from langbot_plugin.api.proxies.query_based_api import QueryBasedAPIProxy
+            from henu_plugin.electricity_errors import failure
+            try:
+                proxy = QueryBasedAPIProxy(query_id=query_id, plugin_runtime_handler=self.plugin.plugin_runtime_handler)
+                bot = await proxy.get_bot_uuid()
+            except Exception as exc:
+                return failure(exc, registration=True)
+            result = await service.run_electricity_cli(spec, session, identity_hint, plugin=self.plugin, bot=bot)
             return await self._finish_delivery(result, {"command": clean_command}, session, query_id)
         if spec.resolved_tool == "grade_query" and str(getattr(session.launcher_type, "value", session.launcher_type)) != "person":
             return {"success": False, "error_code": "private_reply_required", "msg": "个人成绩只能在私聊查询。", "reply_text": "个人成绩只能在私聊查询。"}

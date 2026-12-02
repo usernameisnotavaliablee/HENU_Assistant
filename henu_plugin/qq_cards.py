@@ -322,6 +322,11 @@ def result_card(result: dict, tool: str = "henu_cli", *, private: bool = False) 
     rain_card = rain_result_card(result, tool)
     if rain_card is not None:
         return rain_card
+    if tool == "electricity_query":
+        status = ("处理中" if result.get("queued") else "请选择" if result.get("candidates")
+                  else "已查到" if result.get("success") else "未查到")
+        message = str(result.get("reply_text") or result.get("msg") or "")
+        return Card("宿舍电费", status, tuple(escape(line) for line in message.splitlines()), "")
     if tool == "custom_event":
         return Card("自定义日程", "已完成" if result.get("success") else "未完成",
             tuple(escape(line) for line in str(result.get("reply_text") or result.get("msg") or "").splitlines() if line.strip()))

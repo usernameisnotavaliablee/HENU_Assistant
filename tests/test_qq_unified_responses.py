@@ -552,91 +552,134 @@ def test_runtime_restart_during_a_prepared_map_has_an_explicit_fallback(harness)
     asyncio.run(run())
 
 
-def test_electricity_never_queues_or_blocks_another_users_schedule(harness, monkeypatch, tmp_path):
-    from threading import Event
-
+def electricity_harness(harness, monkeypatch, tmp_path, query, workers=1):
     from campus_core import electricity_client
+    from campus_core.atomic_io import atomic_write_json
+    from henu_plugin.electricity_queue import ElectricityQueue
     from henu_plugin.hardened_service import HardenedHenuPluginService
+
+    path = tmp_path / "operator.json"
+    atomic_write_json(path, {"user_id": "operator", "payProId": "project"})
+    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
+    monkeypatch.setattr(electricity_client, "query_saved", query)
+    service = HardenedHenuPluginService(tmp_path)
+    service.electricity_queue = ElectricityQueue(workers=workers)
+    harness.plugin.service = service
+    harness.plugin.send_message = AsyncMock()
+    counter = 0
+
+    async def call(user, command):
+        nonlocal counter
+        counter += 1
+        harness.variables[counter] = {"henu_sender_id": user, "henu_launcher_id": user, "henu_launcher_type": "person"}
+        session = Session(launcher_type=LauncherTypes.PERSON, launcher_id=user, sender_id=user)
+        return await harness.tool.call({"command": command}, session, counter)
+    return service, call
+
+
+def reading(room):
+    return [{"campus": "示例校区", "building": "东苑26栋", "room": room,
+             "meter": "lighting", "quantity": 12, "unit": "度"}]
+
+
+def test_queued_rooms_run_in_order_and_deliver_after_turn(harness, monkeypatch, tmp_path):
+    from threading import Event
+    from campus_core import electricity_client as ec
     from henu_plugin.storage_adapter import PluginStorageAdapter
 
     started, release = Event(), Event()
-    storage_users = []
-    load_all = PluginStorageAdapter.load_all
-
-    async def track_storage(adapter):
-        storage_users.append(adapter._storage_key)
-        return await load_all(adapter)
-
+    rooms = []
     def query(path, address, **kwargs):
-        started.set()
-        assert release.wait(4)
-        return [{"campus": "示例", "building": "示例苑", "room": "101",
-                 "meter": "lighting", "quantity": 12, "unit": "度"}]
+        rooms.append(address.number)
+        if address.number == "101":
+            started.set()
+            assert release.wait(5)
+        if address.number == "102":
+            raise ec.ElectricityTimeout("超时")
+        return reading(address.number)
 
-    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(tmp_path / "context.json"))
-    monkeypatch.setattr(electricity_client, "query_saved", query)
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
     monkeypatch.setattr(PluginStorageAdapter, "_shared_temp_dir", tmp_path)
-    monkeypatch.setattr(PluginStorageAdapter, "load_all", track_storage)
-    service = HardenedHenuPluginService(tmp_path)
     service._tool_dispatch["schedule_query"] = lambda params: week_payload()
-    h = harness
-    h.plugin.service = service
-    bob = Session(launcher_type=LauncherTypes.PERSON, launcher_id="bob", sender_id="bob")
-    h.variables[2] = h.variables[3] = {"henu_sender_id": "bob", "henu_launcher_id": "bob"}
 
     async def run():
-        command = {"command": "electricity 示例苑12 101照明"}
-        first = asyncio.create_task(h.tool.call(command, h.session, 1))
+        first = asyncio.create_task(call("甲", "electricity 东苑26 101照明"))
+        assert await asyncio.to_thread(started.wait, 2)
         try:
-            assert await asyncio.to_thread(started.wait, 1)
-            assert storage_users == []
-            busy = await asyncio.wait_for(h.tool.call(command, bob, 2), 1)
-            assert busy["error_code"] == "electricity_busy"
-            schedule = await asyncio.wait_for(h.tool.call({"command": "schedule week"}, bob, 3), 1)
-            assert schedule["success"]
-            assert storage_users == ["bob"]
+            second = await call("乙", "electricity 东苑26 102照明")
+            third = await call("丙", "electricity 东苑26 103照明")
+            duplicate = await call("丙", "electricity 东苑26栋103室照明")
+            assert [r["ahead"] for r in (second, third, duplicate)] == [1, 2, 2]
+            assert "前面还有 2 笔" in third["reply_text"]
+            harness.plugin.get_plugin_storage.assert_not_awaited()
+            schedule = await asyncio.wait_for(call("丙", "schedule week"), 1)
+            assert schedule["success"] and schedule["cli"]["resolved_tool"] == "schedule_query"
+            assert rooms == ["101"]
         finally:
             release.set()
-            result = await first
-        assert result["success"] and "12 度" in result["reply_text"]
+        assert "101室" in (await first)["reply_text"]
+        await asyncio.gather(*service.electricity_queue.tasks)
+        sent = [(bot, kind, user, body.root[0].text) for (bot, kind, user, body), _ in harness.plugin.send_message.call_args_list]
+        assert rooms == ["101", "102", "103"]
+        assert [(b, k, u) for b, k, u, _ in sent] == [("bot", "person", "乙"), ("bot", "person", "丙")]
+        assert "电费-102-" in sent[0][3] and "103室" in sent[1][3]
+        assert "刚查过" in (await call("丙", "electricity 东苑26 103照明"))["reply_text"]
+        assert (await call("丙", "electricity 东苑26 104照明"))["success"]
 
     asyncio.run(run())
 
 
-def test_electricity_timeout_keeps_worker_slot_until_it_exits(harness, monkeypatch, tmp_path):
+def test_twenty_people_share_one_read(harness, monkeypatch, tmp_path):
     from threading import Event
-
-    from campus_core import electricity_client
-    from henu_plugin import service as service_module
-    from henu_plugin.hardened_service import HardenedHenuPluginService
-
     started, release = Event(), Event()
-
-    def slow_query(path, address, **kwargs):
+    def query(path, address, **kwargs):
         started.set()
-        assert release.wait(4)
-        return [{"campus": "示例", "building": "示例苑", "room": "101",
-                 "meter": "lighting", "quantity": 12, "unit": "度"}]
-
-    monkeypatch.setattr(service_module, "_ELECTRICITY_QUERY_SECONDS", 0.1)
-    monkeypatch.setattr(service_module, "_ELECTRICITY_COOLDOWN", service_module.TTLCache(default_ttl=10))
-    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(tmp_path / "context.json"))
-    monkeypatch.setattr(electricity_client, "query_saved", slow_query)
-    h = harness
-    h.plugin.service = HardenedHenuPluginService(tmp_path)
-
+        assert release.wait(5)
+        return reading(address.number)
+    school = Mock(side_effect=query)
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
     async def run():
-        command = {"command": "electricity 示例苑12 101照明"}
+        command = "electricity 东苑26 101照明"
+        first = asyncio.create_task(call("甲", command))
+        assert await asyncio.to_thread(started.wait, 2)
         try:
-            result = await h.tool.call(command, h.session, 1)
-            assert started.is_set() and result["error_code"] == "electricity_timeout"
-            result = await h.tool.call(command, h.session, 2)
-            assert result["error_code"] == "electricity_busy"
+            receipts = await asyncio.gather(*(call(str(i), command) for i in range(1, 20)))
+            assert all(r["queued"] for r in receipts)
+            assert (await call("甲", command))["queued"]
         finally:
             release.set()
-            # A sentinel runs after the electricity worker's done callbacks.
-            await asyncio.wrap_future(service_module._ELECTRICITY_WORKER.submit(lambda: None))
+        assert "12 度" in (await first)["reply_text"]
+        await asyncio.gather(*service.electricity_queue.tasks)
+        assert school.call_count == 1
+        sent = harness.plugin.send_message.call_args_list
+        assert sorted(c.args[2] for c in sent) == sorted(str(i) for i in range(1, 20))
+        assert all("12 度" in c.args[3].root[0].text for c in sent)
+    asyncio.run(run())
 
+
+def test_timeout_keeps_slot_and_waiting_has_own_budget(harness, monkeypatch, tmp_path):
+    from threading import Event
+    from henu_plugin import service as service_module
+    import time
+    release = Event()
+    def query(path, address, deadline, **kwargs):
+        if address.number == "101":
+            assert release.wait(5)
+        else:
+            assert deadline - time.monotonic() > 0.04
+        return reading(address.number)
+    monkeypatch.setattr(service_module, "_ELECTRICITY_QUERY_SECONDS", 0.10)
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+    async def run():
+        expired = await call("甲", "electricity 东苑26 101")
+        assert expired["error_code"] == "electricity_timeout"
+        next_room = await call("乙", "electricity 东苑26 102")
+        assert next_room["queued"]
+        await asyncio.sleep(0.15)
+        harness.plugin.send_message.assert_not_awaited()
+        release.set()
+        await asyncio.gather(*service.electricity_queue.tasks)
+        assert "102室" in harness.plugin.send_message.await_args.args[3].root[0].text
     asyncio.run(run())
 
 
@@ -658,7 +701,6 @@ def test_electricity_normal_message_reaches_model(harness, monkeypatch, tmp_path
 
     query = Mock(return_value=[{"campus": "示例", "building": "示例苑12栋", "room": "101",
                                "floor": "1层", "meter": "lighting", "quantity": 12, "unit": "度"}])
-    monkeypatch.setattr(service_module, "_ELECTRICITY_COOLDOWN", service_module.TTLCache(default_ttl=10))
     monkeypatch.setattr(electricity_client, "query_saved", query)
     monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(tmp_path / "electricity.json"))
 
@@ -741,7 +783,6 @@ def test_electricity_exchange_failure_reaches_qq_and_cli_without_token_rotation(
     refresh = Mock(side_effect=RuntimeError("synthetic-private"))
     monkeypatch.setattr(ec, "login_and_refresh", refresh)
     monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
-    monkeypatch.setattr(service_module, "_ELECTRICITY_COOLDOWN", service_module.TTLCache(default_ttl=10))
     harness.plugin.service = HardenedHenuPluginService(tmp_path)
 
     async def run():

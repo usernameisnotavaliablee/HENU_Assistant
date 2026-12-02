@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import hashlib
 import logging
 import os
 import re
@@ -508,8 +509,19 @@ def _account_project(context: dict) -> tuple:
     return tuple(context.get(k) for k in ("user_id", "login_name", "schoolcode", "payProId", "businesstype"))
 
 
+def _scope(context: dict) -> str:
+    # Legacy files may only identify their operator by an opaque session.
+    owner = context.get("user_id") or context.get("login_name") or context.get("session_id") or context.get("cookie")
+    fields = (owner, *(context.get(k) for k in sorted(PROJECT_FIELDS)))
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def saved_scope(path: Path) -> str:
+    return _scope(_load_context(path))
+
+
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
-                deadline: float | None = None) -> list[dict]:
+                deadline: float | None = None, expected_scope: str | None = None) -> list[dict]:
     """用私有上下文文件查询；会话过期时先 pay.do 换票重试一次，有读数时回写 Cookie。"""
     if isinstance(address, str):
         try:
@@ -519,6 +531,8 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
     # 读取时避开尚未完成的续期，普通网络查询期间不占锁。
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
         context = _load_context(path)
+        if expected_scope is not None and _scope(context) != expected_scope:
+            raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
     try:
         outcomes, cookies = _query_once(context, address, deadline)
     except ElectricityAuthError:

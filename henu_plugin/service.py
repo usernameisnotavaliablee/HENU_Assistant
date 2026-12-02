@@ -9,7 +9,7 @@ import re
 import shlex
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +21,7 @@ from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure
+from henu_plugin.electricity_queue import ElectricityQueue
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
     LIBRARY_QUERY_CACHE,
@@ -56,10 +57,6 @@ from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QuizError, RainQuiz
 
 _RUNTIME_STATE_LOCK = threading.RLock()
 _CURRENT_IDENTITY: threading.local = threading.local()
-_ELECTRICITY_COOLDOWN = TTLCache[bool](default_ttl=10)
-# ponytail: 一个运营会话共用一个工作线程。实例内忙时直接退回，避免占用课表线程。
-_ELECTRICITY_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="electricity")
-_ELECTRICITY_SLOT = threading.BoundedSemaphore(1)
 _ELECTRICITY_QUERY_SECONDS = 20.0
 
 
@@ -169,6 +166,8 @@ def _electricity_context_path() -> Path | None:
 class HenuPluginService:
     def __init__(self, base_dir: Path):
         self.base_dir = base_dir
+        self.electricity_queue = ElectricityQueue()
+        self.electricity_choices = TTLCache(default_ttl=600)
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
 
@@ -1007,46 +1006,65 @@ class HenuPluginService:
             force_refresh=_bool(params.get("force_refresh"), False),
         )
 
-    async def run_electricity_cli(self, spec: CliCommandSpec, session: provider_session.Session,
-                                  identity_hint: dict[str, Any], *,
-                                  address: electricity_client.MeterAddress | None = None) -> dict[str, Any]:
+    async def run_electricity_cli(self, spec, session, identity_hint, *, plugin, bot):
+        from henu_plugin.qq_cards import card_chain
+
         identity = self._resolve_identity(session, identity_hint)
         if identity.launcher_type != "person":
             return {"success": False, "error_code": "private_reply_required", "msg": "请在私聊中查询电量。"}
-        if not _ELECTRICITY_SLOT.acquire(blocking=False):
-            return {"success": False, "error_code": "electricity_busy", "msg": "电费查询正忙，请稍后再试。"}
-
-        deadline = time.monotonic() + _ELECTRICITY_QUERY_SECONDS
+        if (not bot or identity.sender_id.lower() in {"", "unknown", "none", "0"}
+                or identity.sender_id != identity.launcher_id):
+            return electricity_failure(ValueError("missing private route"), registration=True)
+        target = (bot, identity.sender_id)
         try:
-            future = _ELECTRICITY_WORKER.submit(
-                self._electricity_query, spec.params, deadline=deadline, openid=identity.qq, address=address,
-            )
-        except RuntimeError:
-            _ELECTRICITY_SLOT.release()
-            return {"success": False, "msg": "电费服务暂不可用，请稍后再试。"}
-        # 等工作线程实际退出才放行下一笔，不能由 QQ 等待超时触发放行。
-        future.add_done_callback(lambda _: _ELECTRICITY_SLOT.release())
-        try:
-            result = await asyncio.wait_for(asyncio.wrap_future(future), max(0, deadline - time.monotonic()))
+            path = _electricity_context_path()
+            if path is None:
+                raise electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。")
+            scope = await asyncio.to_thread(electricity_client.saved_scope, path)
+            choice_key = (target, path, scope)
+            text = spec.params["text"]
+            if text.startswith("select "):
+                choices = self.electricity_choices.get(choice_key) or []
+                index = text.removeprefix("select ")
+                if index not in {str(i) for i in range(1, len(choices) + 1)}:
+                    return {"success": False, "msg": "当前私聊没有这个候选，请重新提供宿舍地址。"}
+                text = choices[int(index) - 1]["command_text"]
+            address = electricity_client.parse_meter_text(text)
+        except electricity_client.MeterLookupError as exc:
+            return {"success": False, "msg": str(exc)}
         except Exception as exc:
-            result = electricity_failure(exc)
-        return self._cli_result(spec, result, redact_cli_command(spec.raw))
+            return electricity_failure(exc)
 
-    def _electricity_query(self, params: dict[str, Any], *, deadline: float | None = None,
-                           openid: str = "", address: electricity_client.MeterAddress | None = None) -> dict[str, Any]:
-        path = _electricity_context_path()
+        def remember(result):
+            if result.get("candidates"):
+                self.electricity_choices.set(choice_key, result["candidates"])
+
+        async def deliver(result):
+            remember(result)
+            message = result.get("reply_text") or result["msg"]
+            try:
+                await plugin.send_message(bot, "person", target[1], card_chain(message))
+            except Exception as exc:
+                electricity_failure(exc)
+
+        query = partial(self._electricity_query, spec.params, address=address, path=path, scope=scope)
+        result = await self.electricity_queue.submit(
+            plugin, (path, scope, address), target, query, deliver, _ELECTRICITY_QUERY_SECONDS)
+        remember(result)
+        return self._cli_result(spec, result.copy(), redact_cli_command(spec.raw))
+
+    def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None):
+        path = path or _electricity_context_path()
         if path is None:
-            return {"success": False, "msg": "电费查询未配置，需要管理员设置 HENU_ELECTRICITY_CONTEXT。"}
-        openid = openid or self._current_openid()
-        if openid and _ELECTRICITY_COOLDOWN.get(openid):
-            return {"success": False, "msg": "查询太快，请 10 秒后再试。"}
+            return electricity_failure(electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。"))
         try:
-            outcomes = electricity_client.query_saved(path, address or _text(params.get("text")), deadline=deadline)
+            kwargs = {"expected_scope": scope} if scope is not None else {}
+            outcomes = electricity_client.query_saved(path, address or _text(params.get("text")), deadline=deadline, **kwargs)
         except electricity_client.ElectricityLookupError as exc:
             lines = [str(exc)]
-            lines.extend(f"电费 {candidate.command_text}" for candidate in exc.candidates)
+            lines.extend(f"{i}. 电费 {item.command_text}" for i, item in enumerate(exc.candidates, 1))
             if exc.candidates:
-                lines.append("复制一条电费命令重查。")
+                lines.append("回复编号，或复制一条电费命令重查。")
             return {
                 "success": False, "msg": str(exc), "reply_text": "\n".join(lines),
                 "candidates": [{"campus": item.campus, "building": item.building, "room": item.room,
@@ -1070,8 +1088,6 @@ class HenuPluginService:
             lines.append(f"{kind}：{item['error']}" if "error" in item
                          else f"{kind}：剩余 {item['quantity']} {item['unit'] or ''}".rstrip())
         success = any("error" not in item for item in outcomes)
-        if success and openid:
-            _ELECTRICITY_COOLDOWN.set(openid, True)
         return {"success": success, "reply_text": "\n".join(lines)}
 
     def _yuketang_config_path(self) -> Path:
