@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from functools import partial
 import time
 from threading import Lock
+from uuid import uuid4
 
 from campus_core.electricity_client import ElectricityTimeout
 
@@ -131,7 +132,7 @@ class MeterReads:
         self.lock = Lock()
         self.entries = OrderedDict()
 
-    def read(self, scope, admitted, deadline, meter, operation):
+    def read(self, scope, admitted, deadline, meter, operation, *, record=None):
         key = (scope, meter)
         with self.lock:
             entry = self.entries.get(key)
@@ -145,7 +146,10 @@ class MeterReads:
                 owner = True
         if not owner:
             try:
-                return future.result(timeout=max(0, deadline - time.monotonic()))
+                receipt, result = future.result(timeout=max(0, deadline - time.monotonic()))
+                if record is not None:
+                    record.append(receipt)
+                return result
             except TimeoutError:
                 raise ElectricityTimeout("等待读表超时，请稍后再试。") from None
         try:
@@ -157,7 +161,10 @@ class MeterReads:
             raise
         with self.lock:
             self.entries[key] = (future, time.monotonic())
-            future.set_result(result)
+            receipt = uuid4().hex
+            future.set_result((receipt, result))
+            if record is not None:
+                record.append(receipt)
             if len(self.entries) > 256:
                 for previous, (_, finished) in self.entries.items():
                     if finished is not None:

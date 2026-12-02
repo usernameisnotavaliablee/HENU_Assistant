@@ -12,6 +12,7 @@ import time
 from functools import partial
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakValueDictionary
 from typing import Any, Callable
 
 from langbot_plugin.api.entities.builtin.provider import session as provider_session
@@ -170,6 +171,7 @@ class HenuPluginService:
         self.base_dir = base_dir
         self.electricity_queue = ElectricityQueue()
         self.electricity_meter_reads = MeterReads()
+        self.electricity_delivery_locks = WeakValueDictionary()
         self.electricity_choices = TTLCache(default_ttl=600)
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
@@ -1040,6 +1042,7 @@ class HenuPluginService:
 
         result = await self._submit_electricity(plugin, path, scope, address, target, key=key)
         result = result.copy()
+        result.pop("_meter_reads", None)
         if result.get("candidates"):
             result["_electricity_choice_key"] = choice_key
         return self._cli_result(spec, result, redact_cli_command(spec.raw))
@@ -1061,23 +1064,28 @@ class HenuPluginService:
 
         replies = PendingReplies(path)
         message = card_chain(result.get("reply_text") or result["msg"])
-        delay = 1
-        async def send():
-            await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
-            if result.get("candidates"):
-                self.electricity_choices.set((target, path, scope), result["candidates"])
+        reads = result.get("_meter_reads")
+        receipt = hashlib.sha256(repr((scope, target, sorted(reads))).encode()).hexdigest() if reads else None
+        lock = self.electricity_delivery_locks.setdefault((path, receipt or ticket), asyncio.Lock())
 
-        for operation in (partial(replies.remember, ticket, result), send, partial(replies.remove, ticket)):
+        async def retry(operation):
+            delay = 1
             while True:
                 try:
-                    pending = operation()
-                    if pending is not None:
-                        await pending
-                    break
+                    value = operation()
+                    return await value if asyncio.iscoroutine(value) else value
                 except Exception as exc:
                     electricity_failure(exc)
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 60)
+
+        await retry(partial(replies.remember, ticket, result))
+        async with lock:
+            if not receipt or not await retry(partial(replies.already_delivered, receipt)):
+                await retry(lambda: asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20))
+                if result.get("candidates"):
+                    self.electricity_choices.set((target, path, scope), result["candidates"])
+            await retry(partial(replies.remove, ticket, receipt))
 
     async def recover_electricity(self, plugin):
         path = _electricity_context_path()
@@ -1107,9 +1115,10 @@ class HenuPluginService:
         if path is None:
             return electricity_failure(electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。"))
         try:
+            read_receipts = []
             kwargs = {"expected_scope": scope} if scope is not None else {}
             if admitted is not None:
-                kwargs["read_meter"] = partial(self.electricity_meter_reads.read, (path, scope), admitted, deadline)
+                kwargs["read_meter"] = partial(self.electricity_meter_reads.read, (path, scope), admitted, deadline, record=read_receipts)
             outcomes = electricity_client.query_saved(
                 path, address or _text(params.get("text")), deadline=deadline, **kwargs,
                 on_meter_error=lambda exc: electricity_failure(exc)["reply_text"])
@@ -1141,7 +1150,10 @@ class HenuPluginService:
             lines.append(f"{kind}：{item['error']}" if "error" in item
                          else f"{kind}：剩余 {item['quantity']} {item['unit'] or ''}".rstrip())
         success = any("error" not in item for item in outcomes)
-        return {"success": success, "reply_text": "\n".join(lines)}
+        result = {"success": success, "reply_text": "\n".join(lines)}
+        if read_receipts and len(read_receipts) == len(outcomes):
+            result["_meter_reads"] = read_receipts
+        return result
 
     def _yuketang_config_path(self) -> Path:
         paths = get_current_user_paths()

@@ -32,6 +32,8 @@ class PendingReplies:
                 db.execute("""CREATE TABLE IF NOT EXISTS replies (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, address TEXT NOT NULL,
                     bot TEXT NOT NULL, sender TEXT NOT NULL, result TEXT)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS delivered (
+                    receipt TEXT PRIMARY KEY, finished INTEGER NOT NULL)""")
                 yield db
         finally:
             db.close()
@@ -45,14 +47,24 @@ class PendingReplies:
         with self.connect() as db:
             db.execute("UPDATE replies SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), ticket))
 
-    def remove(self, ticket):
+    def already_delivered(self, receipt):
         with self.connect() as db:
+            return db.execute("SELECT 1 FROM delivered WHERE receipt=?", (receipt,)).fetchone() is not None
+
+    def remove(self, ticket, receipt=None):
+        with self.connect() as db:
+            if receipt:
+                db.execute("INSERT OR IGNORE INTO delivered VALUES (?,unixepoch())", (receipt,))
+                db.execute("DELETE FROM delivered WHERE finished < unixepoch()-86400")
             db.execute("DELETE FROM replies WHERE id=?", (ticket,))
 
     def pending(self):
         if not self.path.exists():
             return []
         with self.connect() as db:
+            # Older workers could save two promises for the same pending room and private chat.
+            db.execute("""DELETE FROM replies WHERE result IS NULL AND id NOT IN (
+                SELECT MIN(id) FROM replies WHERE result IS NULL GROUP BY scope, address, bot, sender)""")
             return [(ticket, scope, MeterAddress(**json.loads(address)), (bot, sender),
                      json.loads(result) if result is not None else None)
                     for ticket, scope, address, bot, sender, result in

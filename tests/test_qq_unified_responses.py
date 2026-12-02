@@ -997,3 +997,50 @@ def test_select_uses_only_the_card_actually_shown(harness, monkeypatch, tmp_path
         assert "101室" in (await call("select 1", 2))["reply_text"]
     asyncio.run(run())
     assert seen == ["101", "102", "101"]
+
+
+def test_equivalent_live_addresses_send_one_result_and_clear_both_tickets(harness, monkeypatch, tmp_path):
+    from threading import Event
+    from henu_plugin.electricity_replies import PendingReplies
+    started, release = Event(), Event()
+    meter = Mock(return_value=12)
+    def query(path, address, read_meter, **kwargs):
+        if address.number == "101":
+            started.set()
+            assert release.wait(4)
+            return reading("101")
+        assert read_meter("official-lamp", meter) == 12
+        return reading("638")
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+    async def run():
+        first = asyncio.create_task(call("甲", "electricity 东苑26 101"))
+        assert await asyncio.to_thread(started.wait, 2)
+        try:
+            assert (await call("乙", "electricity 东苑26 638照明"))["queued"]
+            assert (await call("乙", "electricity 东苑26638照明"))["queued"]
+        finally:
+            release.set()
+        await first
+        await asyncio.gather(*service.electricity_queue.tasks)
+        assert PendingReplies(tmp_path / "operator.json").pending() == []
+    asyncio.run(run())
+    assert meter.call_count == 1
+    harness.plugin.send_message.assert_awaited_once()
+
+
+def test_restart_retires_duplicate_pending_tickets(harness, monkeypatch, tmp_path):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+    query = Mock(side_effect=lambda *a, **kw: reading("101"))
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, query)
+    path = tmp_path / "operator.json"
+    book = PendingReplies(path)
+    for _ in range(2):
+        book.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+    async def run():
+        for _ in range(2):
+            await service.recover_electricity(harness.plugin)
+            await asyncio.gather(*service.electricity_queue.tasks)
+    asyncio.run(run())
+    harness.plugin.send_message.assert_awaited_once()
+    assert query.call_count == 1 and book.pending() == []
