@@ -503,3 +503,38 @@ def test_failed_renewal_is_shared_by_two_processes(tmp_path, monkeypatch):
         job.join(6)
         assert job.exitcode == 0
     assert attempts.value == 1
+
+
+def test_legacy_and_scoped_jars_share_the_same_login_stamp():
+    from campus_core import electricity_client as ec
+    old = {**_context(), "session_id": "renewable", "cookie": "SESSION=old"}
+    host = httpx.URL(ec.ORIGIN).host
+    jar = {**old, "cookie_jar": [["SESSION", "old", host, "/", False, None],
+                                 ["route", "ordinary", host, "/CloudPayment/user/", False, None]]}
+    assert ec._auth_stamp(old) == ec._auth_stamp(jar)
+
+
+def test_time_expired_jar_renews_before_sending_anonymous_requests(tmp_path, monkeypatch):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    host, path = httpx.URL(ec.ORIGIN).host, tmp_path / "ctx"
+    context = {**_context(), "cookie": "SESSION=old", "session_id": "renewable",
+               "cookie_jar": [["SESSION", "old", host, "/", False, 1]], "directory": [
+                   {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+                    "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    atomic_write_json(path, context)
+    calls = []
+    def renew(path, **kwargs):
+        calls.append("renew")
+        current = ec._load_context(path)
+        current.pop("cookie_jar")
+        atomic_write_json(path, {**current, "cookie": "SESSION=fresh"})
+        return {"recognized": True}
+    def school(request):
+        calls.append(request.url.path.rsplit("/", 1)[-1])
+        assert request.headers["Cookie"] == "SESSION=fresh"
+        return httpx.Response(200, json={"businessData": {"useFlag": "1"}, "returncode": "100", "quantity": "12"})
+    monkeypatch.setattr(ec, "refresh_saved", renew)
+    monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
+    assert ec.query_saved(path, "东苑26 638照明")[0]["quantity"] == 12
+    assert calls == ["renew", "checkRoomCount.do", "getRoomState.do"]
