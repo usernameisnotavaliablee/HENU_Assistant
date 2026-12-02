@@ -549,14 +549,9 @@ def saved_scope(path: Path) -> str:
 
 
 def _auth_stamp(context):
-    # Ordinary routing cookies may rotate without renewing the login.
-    rows = context.get("cookie_jar")
-    if rows is None:
-        host = httpx.URL(ORIGIN).host
-        rows = [(name, value, host, "/") for name, sep, value in
-                (part.strip().partition("=") for part in context["cookie"].split(";")) if sep]
-    sessions = sorted((row[2].lstrip("."), row[3], row[1]) for row in rows if row[0] == "SESSION")
-    login = (_scope(context), context.get("session_id"), context.get("login_token"), sessions)
+    # A new receipt proves a renewal. Web pages can freely change their cookies
+    # (including SESSION paths) while still using the same native login.
+    login = (_scope(context), context.get("session_id"), context.get("login_token"))
     return hashlib.sha256(json.dumps(login, sort_keys=True).encode()).hexdigest()
 
 
@@ -600,7 +595,7 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                 if last.get("error"):
                     kind = _RENEWAL_ERRORS.get(last["error"], ElectricityProtocolError)
                     raise kind(last["message"]) from None
-            elif _auth_stamp(current) == stamp:
+            else:
                 receipt = {"id": uuid4().hex, "stamp": stamp}
                 try:
                     report = refresh_saved(path, deadline=deadline)

@@ -512,6 +512,8 @@ def test_legacy_and_scoped_jars_share_the_same_login_stamp():
     jar = {**old, "cookie_jar": [["SESSION", "old", host, "/", False, None],
                                  ["route", "ordinary", host, "/CloudPayment/user/", False, None]]}
     assert ec._auth_stamp(old) == ec._auth_stamp(jar)
+    jar["cookie_jar"].append(["SESSION", "old", host, "/CloudPayment/user/", False, None])
+    assert ec._auth_stamp(old) == ec._auth_stamp(jar)
 
 
 def test_time_expired_jar_renews_before_sending_anonymous_requests(tmp_path, monkeypatch):
