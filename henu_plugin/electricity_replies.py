@@ -62,9 +62,13 @@ class PendingReplies:
         if not self.path.exists():
             return []
         with self.connect() as db:
-            # Older workers could save two promises for the same pending room and private chat.
-            db.execute("""DELETE FROM replies WHERE result IS NULL AND id NOT IN (
-                SELECT MIN(id) FROM replies WHERE result IS NULL GROUP BY scope, address, bot, sender)""")
+            # Legacy completed tickets have no physical-read ID. The full successful
+            # reply contains the resolved room, floor, meter, quantity and unit.
+            db.execute("""DELETE FROM replies WHERE id NOT IN (
+                SELECT MIN(id) FROM replies GROUP BY scope, bot, sender, result,
+                CASE WHEN json_extract(result, '$.success') = 1
+                          AND json_extract(result, '$.reply_text') IS NOT NULL
+                     THEN NULL ELSE address END)""")
             return [(ticket, scope, MeterAddress(**json.loads(address)), (bot, sender),
                      json.loads(result) if result is not None else None)
                     for ticket, scope, address, bot, sender, result in

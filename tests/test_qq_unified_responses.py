@@ -1044,3 +1044,22 @@ def test_restart_retires_duplicate_pending_tickets(harness, monkeypatch, tmp_pat
     asyncio.run(run())
     harness.plugin.send_message.assert_awaited_once()
     assert query.call_count == 1 and book.pending() == []
+
+
+def test_restart_sends_one_matching_saved_legacy_reading(harness, monkeypatch, tmp_path):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+    school = Mock()
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    book = PendingReplies(path)
+    result = {"success": True, "reply_text": "东苑26栋 638室 照明：剩余 12 度"}
+    for text in ("东苑26 638照明", "东苑26638照明"):
+        book.remember(book.add(saved_scope(path), parse_meter_text(text), ("bot", "甲")), result)
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        await asyncio.gather(*service.electricity_queue.tasks)
+    asyncio.run(run())
+    assert not book.pending()
+    school.assert_not_called()
+    harness.plugin.send_message.assert_awaited_once()
