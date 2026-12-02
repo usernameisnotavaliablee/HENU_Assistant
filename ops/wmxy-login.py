@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx  # noqa: E402
 from campus_core.atomic_io import atomic_write_json, file_transaction  # noqa: E402
 from campus_core.electricity_client import (  # noqa: E402
-    ElectricityError, _exchange_cookie, _load_context, validate_context,
+    ElectricityError, _exchange_cookie, _load_context, _save_cookies, validate_context,
 )
 from campus_core.wmxy_auth import AuthError, exchange_secret, login_password  # noqa: E402
 
@@ -73,7 +73,7 @@ def main() -> int:
             if not report["recognized"]:
                 print("续期信息已保存，云缴费会话未通过选房检查。", file=sys.stderr)
                 return 1
-            atomic_write_json(args.context, {**context, "cookie": report["cookie"]})
+            _save_cookies(args.context, context, {k: report[k] for k in ("cookie", "cookie_jar") if k in report})
     except (AuthError, ValueError, KeyError, TypeError, OSError):
         print("登录或写入续期配置失败，请核对账号、设备与文件权限。", file=sys.stderr)
         return 1

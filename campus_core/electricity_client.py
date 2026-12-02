@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from functools import cache, partial
+from http.cookiejar import Cookie
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -42,7 +43,7 @@ PROJECT_FIELDS = {"schoolcode", "payProId", "businesstype"}
 CONTEXT_FIELDS = PROJECT_FIELDS | {"cookie", "referer"}
 RENEWAL_FIELDS = {"session_id", "custom_id", "login_token", "user_id", "login_name",
                   "device_id", "device_model", "device_product", "device_release"}
-CONTEXT_EXTRAS = RENEWAL_FIELDS | {"directory"}
+CONTEXT_EXTRAS = RENEWAL_FIELDS | {"directory", "cookie_jar"}
 
 # httpx 的 INFO 请求日志含完整 URL，云缴费查询参数里有电表 ID，不进宿主日志。
 logging.getLogger("httpx").addFilter(lambda record: ORIGIN not in str(record.args))
@@ -132,7 +133,9 @@ def _get_json(http: httpx.Client, url: str, params: dict[str, str], headers: dic
         raise ElectricityProtocolError(
             f"刷新电费登录态失败（HTTP {response.status_code}）。上游未返回选房验证结果，请稍后再试。"
         )
-    if response.status_code in (401, 403):
+    if response.status_code == 403:
+        raise ElectricityAccessDenied("云缴费拒绝查询（HTTP 403）。")
+    if response.status_code == 401:
         raise ElectricityAuthError(f"云缴费会话需要重新认证或授权（HTTP {response.status_code}）。")
     if response.has_redirect_location:
         raise ElectricityAuthError("云缴费接口返回重定向，请核对会话并按需重新认证。")
@@ -144,6 +147,8 @@ def _get_json(http: httpx.Client, url: str, params: dict[str, str], headers: dic
         raise ElectricityProtocolError("云缴费返回了非 JSON 内容。") from None
     if not isinstance(data, dict):
         raise ElectricityProtocolError("云缴费未返回有效 JSON 对象。")
+    if str(data.get("returncode")) == "-600" or "idserial为空" in str(data.get("returnmsg", "")):
+        raise ElectricityExpiredError("云缴费会话已过期，需要重新导入登录态。")
     return data
 
 
@@ -212,8 +217,6 @@ def _room_access(http: httpx.Client, context: dict, cookie: str, *, verify_excha
     access = _get_json(http, ROOM_ACCESS, {"schoolCode": context["schoolcode"]},
                        _session_headers(cookie, context["referer"]), verify_exchange=verify_exchange)
     # 2026-11-19 实测：会话空闲过期后返回 returncode=-600「idserial为空」。
-    if "idserial为空" in str(access.get("returnmsg")):
-        raise ElectricityExpiredError("云缴费会话已过期，需要重新导入登录态。")
     business = access.get("businessData")
     flag = business.get("useFlag") if isinstance(business, dict) else None
     if str(flag) == "0":
@@ -227,7 +230,7 @@ def _level(http: httpx.Client, context: dict, optype: str, **parents: str) -> tu
         "schoolcode": context["schoolcode"], "payProId": context["payProId"],
         "businesstype": context["businesstype"], "optype": optype,
         "areaid": "0", "buildid": "0", "levelid": "0", "unitid": "0", **parents,
-    }, _session_headers(context["cookie"], context["referer"]))
+    }, _session_headers(_cookie_for(http, ROOM_CATALOG), context["referer"]))
     if data.get("code") != "SUCCESS":
         raise ElectricityProtocolError("云缴费官方目录查询失败。")
     return _room_options(data.get("roomlist"))
@@ -247,7 +250,7 @@ def _catalog(catalog_level: Callable[..., tuple[RoomOption, ...]]) -> tuple[tupl
 
 def _official_directory(http: httpx.Client, address: dict | MeterAddress, context: dict,
                         catalog_level: Callable[..., tuple[RoomOption, ...]]) -> tuple[FloorDirectory, ...]:
-    _room_access(http, context, context["cookie"])
+    _room_access(http, context, _cookie_for(http, ROOM_ACCESS))
     campuses = catalog_level("1")
     candidates = []
     if isinstance(address, MeterAddress):
@@ -333,6 +336,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
         raise ElectricityInputError("地址需要 campus、building、room，可选 meter、floor。")
     validate_context(context)
 
+    _restore_jar(http, context)
     live = "directory" not in context
     directory: tuple[FloorDirectory, ...] = ()
     catalog_level = cache(partial(_level, http, context))
@@ -349,7 +353,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             meters = resolve_meters(directory, **address, require_pair=live)
         if not live and context.get("session_id"):
             # 导入目录也要先探测会话，过期时才会触发自动换票。
-            _room_access(http, context, context["cookie"])
+            _room_access(http, context, _cookie_for(http, ROOM_ACCESS))
     except MeterLookupError as exc:
         candidates = exc.candidates
         if live and isinstance(address, MeterAddress) and exc.reason == "no_match" and not directory:
@@ -365,7 +369,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             "room": meter.room, "meter": meter.kind, "label": meter.label,
         }
         try:
-            reading = query_balance(http, room_ref, cookie=context["cookie"], referer=context["referer"])
+            reading = query_balance(http, room_ref, cookie=_cookie_for(http, ROOM_STATE), referer=context["referer"])
             if reading.quantity is None:
                 raise ElectricityProtocolError("云缴费未返回该表电量。")
         except (ElectricityNetworkError, ElectricityProtocolError) as exc:
@@ -418,15 +422,56 @@ def _import_curl(text: str) -> dict:
     return context
 
 
-def _merge_cookie(header: str, updates: dict[str, str]) -> str:
-    """把服务端 Set-Cookie 并入 Cookie 头，保留原有顺序。"""
-    pairs = dict(part.strip().partition("=")[::2] for part in header.split(";") if part.strip())
-    pairs.update(updates)
-    return "; ".join(f"{name}={value}" for name, value in pairs.items())
+def _restore_jar(http: httpx.Client, context: dict, *, renew: bool = False) -> None:
+    """老文件只有一个 Cookie 头；新文件保留不同页面的同名 Cookie。"""
+    host = httpx.URL(ORIGIN).host
+    rows = context.get("cookie_jar")
+    if rows is None:
+        for part in context["cookie"].split(";"):
+            name, separator, value = part.strip().partition("=")
+            if separator and not (renew and name == "SESSION"):
+                http.cookies.set(name, value, domain=host, path="/")
+        return
+    try:
+        for row in rows:
+            name, value, domain, path, secure, expires = row
+            if renew and name == "SESSION":
+                continue
+            if not domain or not (host == domain.lstrip(".") or host.endswith("." + domain.lstrip("."))):
+                raise ValueError
+            http.cookies.jar.set_cookie(Cookie(
+                0, name, value, None, False, domain, True, domain.startswith("."), path,
+                True, secure, expires, expires is None, None, None, {},
+            ))
+    except (ValueError, TypeError, AttributeError):
+        raise ElectricityInputError("无法读取云缴费的分页面登录凭证。") from None
 
 
-def _merge_jar(header: str, jar) -> str:
-    return _merge_cookie(header, {item.name: item.value for item in jar})
+def _cookie_for(http: httpx.Client, url) -> str:
+    request = httpx.Request("GET", url)
+    http.cookies.set_cookie_header(request)
+    selected = {}
+    for part in request.headers.get("Cookie", "").split(";"):
+        name, separator, value = part.strip().partition("=")
+        if separator:
+            selected.setdefault(name, value)  # 标准 Cookie jar 已按页面路径从长到短排列。
+    names = dict.fromkeys(c.name for c in http.cookies.jar)
+    return "; ".join(f"{name}={selected[name]}" for name in names if name in selected)
+
+
+def _cookie_snapshot(http: httpx.Client) -> dict:
+    cookies = list(http.cookies.jar)
+    state = {"cookie": _cookie_for(http, ROOM_STATE)}
+    if any(c.path != "/" or c.expires is not None or c.secure or c.domain != httpx.URL(ORIGIN).host
+           for c in cookies):
+        state["cookie_jar"] = [[c.name, c.value, c.domain, c.path, c.secure, c.expires] for c in cookies]
+    return state
+
+
+def _save_cookies(path, context, cookies):
+    updated = context.copy()
+    updated.pop("cookie_jar", None)
+    atomic_write_json(path, {**updated, **cookies})
 
 
 def _seconds_left(deadline: float | None, cap: float) -> float:
@@ -445,11 +490,10 @@ def _http_client(deadline: float | None) -> httpx.Client:
     return httpx.Client(timeout=12, trust_env=False, event_hooks={"request": [apply_budget]})
 
 
-def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None) -> tuple[list[dict], str]:
+def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None) -> tuple[list[dict], dict]:
     with _http_client(deadline) as http:
         outcomes = query_address(http, address, context=context)
-        cookie = _merge_jar(context["cookie"], http.cookies.jar)
-    return outcomes, cookie
+        return outcomes, _cookie_snapshot(http)
 
 
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
@@ -475,16 +519,9 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                 raise
             context = _load_context(path)
             outcomes, cookie = _query_once(context, address, deadline)
-        if cookie != context["cookie"] and any("error" not in item for item in outcomes):
-            atomic_write_json(path, {**context, "cookie": cookie})
+        if cookie != {k: context[k] for k in ("cookie", "cookie_jar") if k in context} and any("error" not in item for item in outcomes):
+            _save_cookies(path, context, cookie)
     return outcomes
-
-
-def _drop_cookies(header: str, names: set[str]) -> str:
-    return "; ".join(
-        part for part in (item.strip() for item in header.split(";"))
-        if part and part.partition("=")[0].strip() not in names
-    )
 
 
 _EXCHANGE_HTTP_REASONS = {
@@ -529,7 +566,8 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
     """用校区会话换云缴费 SESSION；recognized 为真时附带新 Cookie。"""
     if not session_id:
         return {"page_status": None, "issued": [], "recognized": False, "reason": "缺少 session_id。"}
-    base = _drop_cookies(context["cookie"], {"SESSION"})
+    _restore_jar(http, context, renew=True)
+    base = _cookie_for(http, PAY_EXCHANGE)
     page = _exchange_get(http, PAY_EXCHANGE, params={
         "customerId": str(context.get("custom_id") or "1"), "token": session_id, **EXCHANGE_PARAMS,
     }, headers={"Cookie": base, **EXCHANGE_HEADERS}, follow_redirects=False)
@@ -542,12 +580,10 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
         return report | {"recognized": False, "reason": (
             f"刷新电费登录态失败（HTTP {page.status_code}）。上游未返回可用会话，请稍后再试。"
         )}
-    merged = _merge_jar(base, http.cookies.jar)
     current = httpx.URL(PAY_EXCHANGE)
     for _ in range(3):
         current = _exchange_destination(current, page.headers["location"])
-        page = _exchange_get(http, current, headers={"Cookie": merged}, follow_redirects=False)
-        merged = _merge_jar(base, http.cookies.jar)
+        page = _exchange_get(http, current, headers={"Cookie": _cookie_for(http, current)}, follow_redirects=False)
         if not page.has_redirect_location:
             break
     else:
@@ -557,22 +593,15 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
             f"刷新电费登录态失败（HTTP {page.status_code}）。上游未返回可用会话，请稍后再试。"
         )}
     try:
-        _room_access(http, context, merged, verify_exchange=True)
+        _room_access(http, context, _cookie_for(http, ROOM_ACCESS), verify_exchange=True)
     except ElectricityExpiredError:
         return report | {"recognized": False, "session_expired": True,
                          "reason": "换票后的会话未通过选房验证（HTTP 200）。"}
-    reading_request = httpx.Request("GET", ROOM_STATE)
-    http.cookies.set_cookie_header(reading_request)
-    verified_cookies = {}
-    for part in reading_request.headers.get("Cookie", "").split(";"):
-        name, sep, value = part.strip().partition("=")
-        if sep:
-            # 同名 Cookie 中，jar 会优先发送路径更具体的值。
-            verified_cookies.setdefault(name, value)
-    if not verified_cookies.get("SESSION"):
+    cookies = _cookie_snapshot(http)
+    if not any(part.strip().startswith("SESSION=") and part.strip() != "SESSION="
+               for part in cookies["cookie"].split(";")):
         raise ElectricityProtocolError("选房验证后云缴费未保留可用会话，请稍后再试。")
-    return report | {"recognized": True, "follow_status": page.status_code,
-                     "cookie": _merge_cookie(base, verified_cookies)}
+    return report | {"recognized": True, "follow_status": page.status_code, **cookies}
 
 
 def _login_device(context: dict) -> dict:
@@ -588,8 +617,7 @@ def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
         with _http_client(deadline) as http:
             report = _exchange_cookie(http, context, context.get("session_id"))
         if report["recognized"]:
-            cookie = report.pop("cookie")
-            atomic_write_json(path, {**context, "cookie": cookie})
+            _save_cookies(path, context, {k: report.pop(k) for k in ("cookie", "cookie_jar") if k in report})
             return report
         if not report.get("session_expired") or not all(
             context.get(field) for field in ("login_token", "user_id", "login_name", "device_id")
@@ -615,8 +643,7 @@ def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
         with _http_client(deadline) as http:
             report = _exchange_cookie(http, context, context["session_id"]) | {"token_refreshed": True}
         if report["recognized"]:
-            cookie = report.pop("cookie")
-            atomic_write_json(path, {**context, "cookie": cookie})
+            _save_cookies(path, context, {k: report.pop(k) for k in ("cookie", "cookie_jar") if k in report})
     return report
 
 
@@ -651,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
             with file_transaction(args.context):
                 if args.context.exists():
                     previous = _load_context(args.context)
+                    previous.pop("cookie_jar", None)
                     cookie_changed = previous.get("cookie") != context["cookie"]
                     school_changed = previous.get("schoolcode") != context["schoolcode"]
                     if school_changed or (cookie_changed and not args.keep_renewal):

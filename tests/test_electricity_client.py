@@ -15,6 +15,7 @@ from campus_core.electricity_client import (
     ROOM_CATALOG,
     ROOM_FIELDS,
     ROOM_STATE,
+    ElectricityAccessDenied,
     ElectricityAuthError,
     ElectricityInputError,
     ElectricityNetworkError,
@@ -88,7 +89,7 @@ def no_request(_):
         (lambda _: httpx.Response(302, headers={"Location": f"https://example.invalid/{PRIVATE}"}),
          ElectricityAuthError, "重定向", {}),
         (lambda _: httpx.Response(401, text=PRIVATE), ElectricityAuthError, "HTTP 401", {}),
-        (lambda _: httpx.Response(403, text=PRIVATE), ElectricityAuthError, "HTTP 403", {}),
+        (lambda _: httpx.Response(403, text=PRIVATE), ElectricityAccessDenied, "HTTP 403", {}),
         (lambda _: httpx.Response(304), ElectricityProtocolError, "HTTP 304", {}),
         (lambda _: httpx.Response(200, text=PRIVATE), ElectricityProtocolError, "非 JSON", {}),
         (lambda _: httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=PRIVATE.encode()),
@@ -309,7 +310,7 @@ def test_query_saved_retries_after_refresh(monkeypatch, tmp_path):
                 return httpx.Response(200, json={"businessData": {"useFlag": "1"}})
             return httpx.Response(200, json={"returncode": "-600", "returnmsg": "idserial为空"})
         assert url == ROOM_STATE
-        assert request.headers["Cookie"] == "sid=keep; route=fixture; SESSION=rotated"
+        assert request.headers["Cookie"] == "sid=keep; SESSION=rotated; route=fixture"
         return success("7.5")(request)
 
     client = httpx.Client
@@ -317,7 +318,7 @@ def test_query_saved_retries_after_refresh(monkeypatch, tmp_path):
     outcomes = query_saved(context, {"campus": "金明", "building": "东苑26栋", "room": "638", "meter": "aircon"})
     assert [o["quantity"] for o in outcomes] == [Decimal("7.5")]
     stored = json.loads(context.read_text(encoding="utf-8"))
-    assert stored["cookie"] == "sid=keep; route=fixture; SESSION=rotated"
+    assert stored["cookie"] == "sid=keep; SESSION=rotated; route=fixture"
     assert stored["session_id"] == "campus-session"
     assert seen.count(PAY_EXCHANGE) == 2
 
@@ -517,10 +518,41 @@ def test_bot_command_uses_operator_context(monkeypatch, tmp_path, caplog, status
         assert result["success"] is True
         assert result["reply_text"] == "金明校区 东苑26号公寓 6层 638室\n空调：剩余 42.18 度\n照明：剩余 12.35 度"
     else:
-        assert result["success"] is False and "重新导入" in result["msg"]
+        assert result["success"] is False and "HTTP 403" in result["msg"]
     assert "dir-" not in json.dumps(result, ensure_ascii=False) and PRIVATE not in json.dumps(result)
     assert not [record for record in caplog.records if "dir-" in record.getMessage()]
 
     monkeypatch.delenv("HENU_ELECTRICITY_CONTEXT")
     monkeypatch.setattr("henu_plugin.service.ENV_FILE", tmp_path / "missing.env")
     assert "未配置" in HenuPluginService(tmp_path)._henu_cli({"command": "electricity 东苑26 638"})["msg"]
+
+
+@pytest.mark.parametrize("endpoint", [ROOM_ACCESS, ROOM_CATALOG, ROOM_STATE])
+def test_expired_reply_is_recognized_at_each_step(endpoint):
+    from campus_core import electricity_client as ec
+
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(
+        200, json={"returncode": "-600", "returnmsg": "idserial为空"},
+    ))) as client:
+        with pytest.raises(ec.ElectricityExpiredError):
+            ec._get_json(client, endpoint, {}, {})
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_scoped_session_survives_next_query(reverse):
+    from campus_core import electricity_client as ec
+
+    saved = {"cookie": "SESSION=old"}
+    headers = [("Set-Cookie", "SESSION=read; Path=/CloudPayment/user/getRoomState.do"),
+               ("Set-Cookie", "SESSION=catalog; Path=/CloudPayment/user/getRoom.do")]
+    if reverse:
+        headers.reverse()
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, headers=headers))) as client:
+        ec._restore_jar(client, saved)
+        client.get(ROOM_STATE)
+        saved = ec._cookie_snapshot(client)
+    with httpx.Client(trust_env=False) as other:
+        ec._restore_jar(other, saved)
+        assert ec._cookie_for(other, ROOM_STATE) == "SESSION=read"
+        assert ec._cookie_for(other, ROOM_CATALOG) == "SESSION=catalog"
+        assert ec._cookie_for(other, ROOM_ACCESS) == "SESSION=old"
