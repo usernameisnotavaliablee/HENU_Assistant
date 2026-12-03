@@ -114,29 +114,52 @@ class PendingReplies:
                     ticket INTEGER PRIMARY KEY, receipt TEXT NOT NULL)""")
                 db.execute("CREATE INDEX IF NOT EXISTS reply_receipts_by_receipt ON reply_receipts(receipt)")
                 db.execute("""CREATE TABLE IF NOT EXISTS reply_read_leases (
-                    ticket INTEGER PRIMARY KEY, expires INTEGER NOT NULL)""")
+                    ticket INTEGER PRIMARY KEY, reader TEXT NOT NULL, expires INTEGER NOT NULL)""")
+                if not self._read_leases_have_reader(db):
+                    db.execute("BEGIN IMMEDIATE")
+                    if not self._read_leases_have_reader(db):
+                        # Existing leases keep their expiry and can be reclaimed
+                        # after the previous Bot instance stops.
+                        db.execute("ALTER TABLE reply_read_leases ADD COLUMN reader TEXT")
+                    db.commit()
                 yield db
         finally:
             db.close()
 
-    def add(self, scope, address, target):
+    def add(self, scope, address, target, reader=None):
         with self.connect() as db:
-            return db.execute("INSERT INTO replies(scope,address,bot,sender) VALUES (?,?,?,?)",
-                              (scope, json.dumps(asdict(address)), *target)).lastrowid
+            ticket = db.execute("INSERT INTO replies(scope,address,bot,sender) VALUES (?,?,?,?)",
+                                (scope, json.dumps(asdict(address)), *target)).lastrowid
+            if reader is not None:
+                self._claim_read(db, ticket, reader, 60)
+            return ticket
 
     def remember(self, ticket, result):
         with self.connect() as db:
             db.execute("UPDATE replies SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), ticket))
 
-    def claim_read(self, ticket, seconds=60):
+    def claim_reads(self, tickets, reader, seconds=60):
         """Lease an unread ticket. None means another worker already finished it."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM replies WHERE id=? AND result IS NULL", (ticket,)).fetchone():
-                return None
-            return bool(db.execute("""INSERT INTO reply_read_leases VALUES (?,unixepoch()+?)
-                ON CONFLICT(ticket) DO UPDATE SET expires=excluded.expires
-                WHERE reply_read_leases.expires <= unixepoch()""", (ticket, seconds)).rowcount)
+            return {ticket: self._claim_read(db, ticket, reader, seconds) for ticket in tickets}
+
+    @staticmethod
+    def _read_leases_have_reader(db):
+        return any(column[1] == "reader" for column in db.execute("PRAGMA table_info(reply_read_leases)"))
+
+    @staticmethod
+    def _claim_read(db, ticket, reader, seconds):
+        if not db.execute("SELECT 1 FROM replies WHERE id=? AND result IS NULL", (ticket,)).fetchone():
+            return None
+        return bool(db.execute("""INSERT INTO reply_read_leases(ticket,reader,expires) VALUES (?,?,unixepoch()+?)
+            ON CONFLICT(ticket) DO UPDATE SET reader=excluded.reader, expires=excluded.expires
+            WHERE reply_read_leases.reader=excluded.reader OR reply_read_leases.expires <= unixepoch()""",
+            (ticket, reader, seconds)).rowcount)
+
+    def release_read(self, ticket, reader):
+        with self.connect() as db:
+            db.execute("DELETE FROM reply_read_leases WHERE ticket=? AND reader=?", (ticket, reader))
 
     def claim_inline(self, receipt):
         with self.connect() as db:
@@ -148,10 +171,13 @@ class PendingReplies:
                 "INSERT OR IGNORE INTO reply_claims VALUES (?, 'inline', NULL, unixepoch())", (receipt,)
             ).rowcount)
 
-    def claim_reply(self, ticket, receipt, result):
+    def claim_reply(self, ticket, receipt, result, reader=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM replies WHERE id=?", (ticket,)).fetchone():
+                return False
+            lease = db.execute("SELECT reader FROM reply_read_leases WHERE ticket=?", (ticket,)).fetchone()
+            if lease and lease[0] != reader:
                 return False
             previous = db.execute("SELECT receipt FROM reply_receipts WHERE ticket=?", (ticket,)).fetchone()
             if previous and previous[0] != receipt:

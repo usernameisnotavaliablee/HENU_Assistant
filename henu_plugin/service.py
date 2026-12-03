@@ -21,7 +21,7 @@ from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure
-from henu_plugin.electricity_queue import ElectricityQueue, MeterReads
+from henu_plugin.electricity_queue import DeferredReply, ElectricityQueue, MeterReads
 from henu_plugin.electricity_replies import PendingReplies, journal_busy, qq_send_rejected, read_receipt, retry_journal
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
@@ -1064,43 +1064,53 @@ class HenuPluginService:
             result["_electricity_choice_key"] = choice_key
         return self._cli_result(spec, result, redact_cli_command(spec.raw))
 
-    async def _submit_electricity(self, plugin, path, scope, address, target, *, ticket=None, key=None):
+    async def _submit_electricity(self, plugin, path, scope, address, target=None, *, key=None, recovered=()):
         replies = PendingReplies(path)
 
-        async def defer():
-            number = ticket if ticket is not None else await asyncio.to_thread(replies.add, scope, address, target)
-            if ticket is None:
-                return partial(self._deliver_electricity, plugin, path, scope, target, number)
-            return partial(self._deliver_recovered_electricity, plugin, path, scope, address, target, number)
+        def request(recipient, ticket):
+            async def defer(reader, *, reading=False):
+                number = ticket if ticket is not None else await asyncio.to_thread(
+                    replies.add, scope, address, recipient, reader if reading else None)
+
+                async def send(result):
+                    if "_retry_recovery" not in result:
+                        await self._deliver_electricity(plugin, path, scope, recipient, number, result, reader=reader)
+                    elif result["_retry_recovery"]:
+                        try:
+                            await retry_journal(replies.release_read, number, reader)
+                        except Exception as exc:
+                            electricity_failure(exc)
+                            return
+                        await asyncio.sleep(1)
+                        await self._submit_electricity(plugin, path, scope, address, recovered=((recipient, number),))
+
+                return DeferredReply(number, send)
+
+            return recipient, ticket, defer
 
         admitted = time.monotonic()
 
-        def query(*, deadline):
-            if ticket is not None:
+        def query(*, deadline, reader, tickets, inline):
+            claims = {}
+            if tickets:
                 try:
-                    claimed = replies.claim_read(ticket)
+                    claims = replies.claim_reads(tickets, reader)
                 except Exception as exc:
                     if not journal_busy(exc):
                         raise
-                    claimed = False
-                if not claimed:
-                    return {"_retry_recovery": claimed is False}
-            return self._electricity_query({}, deadline=deadline, address=address, path=path,
-                                           scope=scope, admitted=admitted)
+                    claims = dict.fromkeys(tickets, False)
+            result = {}
+            if inline or any(claims.values()):
+                result = self._electricity_query({}, deadline=deadline, address=address, path=path,
+                                                 scope=scope, admitted=admitted)
+            result["_unclaimed_tickets"] = {number: claimed is False for number, claimed in claims.items() if not claimed}
+            return result
 
-        job_key = (path, scope, key or address) if ticket is None else (path, scope, ticket)
         return await self.electricity_queue.submit(
-            plugin, job_key, target, query, defer, _ELECTRICITY_QUERY_SECONDS,
-            recovered=ticket is not None)
+            plugin, (path, scope, key or address), [request(*item) for item in recovered or ((target, None),)],
+            query, _ELECTRICITY_QUERY_SECONDS, recovered=bool(recovered))
 
-    async def _deliver_recovered_electricity(self, plugin, path, scope, address, target, ticket, result):
-        if "_retry_recovery" not in result:
-            await self._deliver_electricity(plugin, path, scope, target, ticket, result)
-        elif result["_retry_recovery"]:
-            await asyncio.sleep(1)
-            await self._submit_electricity(plugin, path, scope, address, target, ticket=ticket)
-
-    async def _deliver_electricity(self, plugin, path, scope, target, ticket, result):
+    async def _deliver_electricity(self, plugin, path, scope, target, ticket, result, *, reader=None):
         from henu_plugin.qq_cards import card_chain
 
         replies = PendingReplies(path)
@@ -1109,7 +1119,7 @@ class HenuPluginService:
 
         try:
             delay = 1
-            while await retry_journal(replies.claim_reply, ticket, receipt, result):
+            while await retry_journal(replies.claim_reply, ticket, receipt, result, reader):
                 try:
                     await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
                 except Exception as exc:
@@ -1157,11 +1167,14 @@ class HenuPluginService:
         await self._resume_electricity_replies(plugin, path, rows)
 
     async def _resume_electricity_replies(self, plugin, path, rows):
+        unread = {}
         for ticket, scope, address, target, result in rows:
             if result is None:
-                await self._submit_electricity(plugin, path, scope, address, target, ticket=ticket)
+                unread.setdefault((scope, address), []).append((target, ticket))
             else:
                 self.electricity_queue.start(plugin, self._deliver_electricity(plugin, path, scope, target, ticket, result))
+        for (scope, address), recipients in unread.items():
+            await self._submit_electricity(plugin, path, scope, address, recovered=recipients)
 
     def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, admitted=None):
         try:

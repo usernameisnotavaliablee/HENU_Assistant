@@ -1,6 +1,7 @@
 """FIFO electricity work and private replies on the plugin's event loop."""
 import asyncio
 from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -21,6 +22,13 @@ class Job:
     start: asyncio.Event
     result: asyncio.Future
     recipients: dict = field(default_factory=dict)
+    reader: str = field(default_factory=lambda: uuid4().hex)
+
+
+@dataclass(frozen=True)
+class DeferredReply:
+    ticket: int
+    send: Callable[[dict], Awaitable[None]]
 
 
 class ElectricityQueue:
@@ -56,9 +64,9 @@ class ElectricityQueue:
             text = f"已排队，前面还有 {ahead} 笔查询。查到后我会发给你。"
         return {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
 
-    async def submit(self, plugin, key, target, query, defer, timeout, *, recovered=False):
+    async def submit(self, plugin, key, requests, query, timeout, *, recovered=False):
         try:
-            admission = self.start(plugin, self._admit(plugin, key, target, query, defer, timeout, recovered))
+            admission = self.start(plugin, self._admit(plugin, key, requests, query, timeout, recovered))
         except Exception as exc:
             return failure(exc, registration=True)
         try:
@@ -67,26 +75,33 @@ class ElectricityQueue:
                 return receipt
             return await asyncio.shield(job.result)
         except asyncio.CancelledError:
-            self.start(plugin, self._recover_cancelled(admission, target, defer))
+            if not recovered:
+                self.start(plugin, self._recover_cancelled(admission, *requests[0]))
             raise
 
-    async def _admit(self, plugin, key, target, query, defer, timeout, recovered):
+    async def _admit(self, plugin, key, requests, query, timeout, recovered):
         async with self.admissions:
-            return await self._register(plugin, key, target, query, defer, timeout, recovered)
+            return await self._register(plugin, key, requests, query, timeout, recovered)
 
-    async def _register(self, plugin, key, target, query, defer, timeout, recovered):
+    async def _defer_recipients(self, job, requests):
+        for target, ticket, defer in requests:
+            route = target, ticket
+            if job.recipients.get(route) is None:
+                was_inline = route in job.recipients
+                job.recipients[route] = await defer(job.reader, reading=job in self.running)
+                if was_inline and not job.result.done():
+                    # Both turns get a receipt and the durable ticket sends the reading.
+                    job.result.set_result(self._receipt(job))
+
+    async def _register(self, plugin, key, requests, query, timeout, recovered):
         job = self.jobs.get(key)
         if job is not None:
-            if job.recipients.get(target) is None:
-                try:
-                    was_inline = target in job.recipients
-                    job.recipients[target] = await defer()
-                    if was_inline and not job.result.done():
-                        # Now both turns get a receipt and the one durable ticket sends the reading.
-                        job.result.set_result(self._receipt(job))
-                except Exception as exc:
-                    return None, failure(exc, registration=True)
+            try:
+                await self._defer_recipients(job, requests)
+            except Exception as exc:
+                return None, failure(exc, registration=True)
             return None, self._receipt(job)
+        target, ticket, _ = requests[0]
         if not recovered and self.cooldown.get((key, target)):
             return None, {"success": False, "msg": "这块表刚查过，请 10 秒后再试。"}
         if not recovered and len(self.running) >= self.workers and len(self.waiting) >= self.capacity:
@@ -98,7 +113,10 @@ class ElectricityQueue:
         try:
             task = self.start(plugin, self._run(job, query, timeout))
             try:
-                job.recipients[target] = None if inline else await defer()
+                if inline:
+                    job.recipients[target, ticket] = None
+                else:
+                    await self._defer_recipients(job, requests)
             except BaseException:
                 task.cancel()
                 raise
@@ -111,40 +129,48 @@ class ElectricityQueue:
             return None, self._receipt(job)
         return job, None
 
-    async def _recover_cancelled(self, admission, target, defer):
+    async def _recover_cancelled(self, admission, target, ticket, defer):
         job, _ = await admission
         if job is None:
             return
         async with self.admissions:
-            if job.recipients.get(target) is not None:
+            if job.recipients.get((target, ticket)) is not None:
                 return
             try:
-                deliver = await defer()
+                deliver = await defer(job.reader, reading=job in self.running)
             except Exception as exc:
                 failure(exc, registration=True)
                 return
             if not job.result.done():
-                job.recipients[target] = deliver
+                job.recipients[target, ticket] = deliver
                 return
-        await deliver(job.result.result())
+        await deliver.send(job.result.result())
 
     async def _run(self, job, query, timeout):
         await job.start.wait()
         future = None
         try:
+            async with self.admissions:
+                tickets = [reply.ticket for reply in job.recipients.values() if reply is not None]
+                inline = any(reply is None for reply in job.recipients.values())
             deadline = time.monotonic() + timeout
-            future = asyncio.get_running_loop().run_in_executor(self.pool, partial(query, deadline=deadline))
+            future = asyncio.get_running_loop().run_in_executor(
+                self.pool, partial(query, deadline=deadline, reader=job.reader, tickets=tickets, inline=inline))
             result = await asyncio.wait_for(asyncio.shield(future), timeout)
         except Exception as exc:
             result = failure(exc)
         async with self.admissions:
             del self.jobs[job.key]
-            for target in job.recipients:
+            unclaimed = result.pop("_unclaimed_tickets", {})
+            for target, _ in job.recipients:
                 if result.get("success"):
                     self.cooldown.set((job.key, target), True)
             if not job.result.done():
                 job.result.set_result(result)
-            sends = asyncio.gather(*(send(result) for send in job.recipients.values() if send))
+            sends = asyncio.gather(*(reply.send(
+                {"_retry_recovery": unclaimed.get(reply.ticket, True)}
+                if reply.ticket in unclaimed or not result else result
+            ) for reply in job.recipients.values() if reply is not None))
         try:
             # A timed-out network thread still occupies its slot until it really exits.
             if future is not None:

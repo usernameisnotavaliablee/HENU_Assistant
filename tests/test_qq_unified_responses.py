@@ -619,10 +619,12 @@ def test_queued_rooms_run_in_order_and_deliver_after_turn(harness, monkeypatch, 
             release.set()
         assert "101室" in (await first)["reply_text"]
         await asyncio.gather(*service.electricity_queue.tasks)
-        sent = [(bot, kind, user, body.root[0].text) for (bot, kind, user, body), _ in harness.plugin.send_message.call_args_list]
+        sent = harness.plugin.send_message.call_args_list
         assert rooms == ["101", "102", "103"]
-        assert [(b, k, u) for b, k, u, _ in sent] == [("bot", "person", "乙"), ("bot", "person", "丙")]
-        assert "电费-102-" in sent[0][3] and "103室" in sent[1][3]
+        assert len(sent) == 2
+        by_route = {(bot, kind, user): body.root[0].text for (bot, kind, user, body), _ in sent}
+        assert "电费-102-" in by_route["bot", "person", "乙"]
+        assert "103室" in by_route["bot", "person", "丙"]
         assert "刚查过" in (await call("丙", "electricity 东苑26 103照明"))["reply_text"]
         assert (await call("丙", "electricity 东苑26 104照明"))["success"]
 
@@ -654,6 +656,46 @@ def test_twenty_people_share_one_read(harness, monkeypatch, tmp_path):
         assert sorted(c.args[2] for c in sent) == sorted(str(i) for i in range(1, 20))
         assert all("12 度" in c.args[3].root[0].text for c in sent)
     asyncio.run(run())
+
+
+def test_rejected_send_does_not_delay_another_private_reply(harness, monkeypatch, tmp_path):
+    from threading import Event
+
+    started, release = Event(), Event()
+    sends = []
+    other_received = asyncio.Event()
+
+    def school(path, address, **kwargs):
+        if address.number == "101":
+            started.set()
+            assert release.wait(4)
+        return reading(address.number)
+
+    async def send(bot, kind, user, text):
+        sends.append(user)
+        if user == "丙":
+            other_received.set()
+        if user == "乙" and sends.count("乙") == 1:
+            await asyncio.wait_for(other_received.wait(), 1)
+            raise ConnectionRefusedError("QQ did not accept connection")
+
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+    harness.plugin.send_message.side_effect = send
+
+    async def run():
+        first = asyncio.create_task(call("甲", "electricity 东苑26 101照明"))
+        assert await asyncio.to_thread(started.wait, 1)
+        try:
+            assert (await call("乙", "electricity 东苑26 102照明"))["queued"]
+            assert (await call("丙", "electricity 东苑26 103照明"))["queued"]
+        finally:
+            release.set()
+        assert "101室" in (await first)["reply_text"]
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    assert sorted(sends) == ["丙", "乙", "乙"]
 
 
 def test_timeout_keeps_slot_and_waiting_has_own_budget(harness, monkeypatch, tmp_path):
@@ -1199,7 +1241,7 @@ def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_p
     if completed:
         journal.remember(ticket, {"success": True, "reply_text": "12 度", "_meter_reads": ["old-read-id"]})
     else:
-        assert journal.claim_read(ticket, seconds=-1)
+        assert journal.claim_reads([ticket], "previous-process", seconds=-1)[ticket]
     original = PendingReplies.pending
     both_started = Barrier(2)
 
@@ -1219,6 +1261,84 @@ def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_p
     harness.plugin.send_message.assert_awaited_once()
     assert school.call_count == (not completed)
     assert not original(journal)
+
+
+@pytest.mark.parametrize("same_person", [False, True])
+def test_waiting_queue_skips_ticket_already_processed_by_another_instance(
+    harness, monkeypatch, tmp_path, same_person,
+):
+    from threading import Event
+    from henu_plugin.hardened_service import HardenedHenuPluginService
+
+    started, release = Event(), Event()
+    rooms = []
+
+    def school(path, address, **kwargs):
+        rooms.append(address.number)
+        if address.number == "101":
+            started.set()
+            assert release.wait(4)
+        return reading(address.number)
+
+    original, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+    restarted = HardenedHenuPluginService(tmp_path)
+    users = ["乙", "乙" if same_person else "丙"]
+
+    async def run():
+        first = asyncio.create_task(call("甲", "electricity 东苑26 101"))
+        assert await asyncio.to_thread(started.wait, 1)
+        try:
+            responses = await asyncio.gather(*(call(user, "electricity 东苑26 102") for user in users))
+            assert all(response["queued"] for response in responses)
+            await restarted.recover_electricity(harness.plugin)
+            while restarted.electricity_queue.tasks:
+                await asyncio.gather(*restarted.electricity_queue.tasks)
+            assert rooms == ["101", "102"]
+        finally:
+            release.set()
+        assert "101室" in (await first)["reply_text"]
+        while original.electricity_queue.tasks:
+            await asyncio.gather(*original.electricity_queue.tasks)
+
+    asyncio.run(run())
+    assert rooms == ["101", "102"]
+    sent = [(call.args[2], call.args[3].root[0].text) for call in harness.plugin.send_message.await_args_list]
+    assert sorted(recipient for recipient, _ in sent) == sorted(set(users))
+    assert all("102室" in text for _, text in sent)
+
+
+def test_two_column_read_lease_survives_migration_and_expired_ticket_recovers(
+    harness, monkeypatch, tmp_path,
+):
+    import sqlite3
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+
+    school = Mock(return_value=reading("102"))
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    journal = PendingReplies(path)
+    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 102"), ("bot", "甲"))
+    with sqlite3.connect(journal.path) as db:
+        db.execute("DROP TABLE reply_read_leases")
+        db.execute("CREATE TABLE reply_read_leases (ticket INTEGER PRIMARY KEY, expires INTEGER NOT NULL)")
+        db.execute("INSERT INTO reply_read_leases VALUES (?, unixepoch()+60)", (ticket,))
+        original_lease = db.execute("SELECT ticket, expires FROM reply_read_leases").fetchone()
+
+    assert journal.claim_reads([ticket], "new-process")[ticket] is False
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT ticket, expires, reader FROM reply_read_leases").fetchone() == (*original_lease, None)
+        db.execute("UPDATE reply_read_leases SET expires=unixepoch()-1 WHERE ticket=?", (ticket,))
+
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    school.assert_called_once()
+    harness.plugin.send_message.assert_awaited_once()
+    assert not journal.pending()
 
 
 def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatch, tmp_path, caplog):
