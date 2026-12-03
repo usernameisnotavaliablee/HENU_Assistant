@@ -238,7 +238,7 @@ def _level(http: httpx.Client, context: dict, optype: str, **parents: str) -> tu
         "schoolcode": context["schoolcode"], "payProId": context["payProId"],
         "businesstype": context["businesstype"], "optype": optype,
         "areaid": "0", "buildid": "0", "levelid": "0", "unitid": "0", **parents,
-    }, _session_headers(_cookie_for(http, ROOM_CATALOG, required=True), context["referer"]))
+    }, _session_headers(_query_cookie(http, context, ROOM_CATALOG), context["referer"]))
     if data.get("code") != "SUCCESS":
         raise ElectricityProtocolError("云缴费官方目录查询失败。")
     return _room_options(data.get("roomlist"))
@@ -258,7 +258,7 @@ def _catalog(catalog_level: Callable[..., tuple[RoomOption, ...]]) -> tuple[tupl
 
 def _official_directory(http: httpx.Client, address: dict | MeterAddress, context: dict,
                         catalog_level: Callable[..., tuple[RoomOption, ...]]) -> tuple[FloorDirectory, ...]:
-    _room_access(http, context, _cookie_for(http, ROOM_ACCESS, required=True))
+    _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
     campuses = catalog_level("1")
     candidates = []
     if isinstance(address, MeterAddress):
@@ -366,7 +366,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             meters = resolve_meters(directory, **address, require_pair=live)
         if not live and context.get("session_id"):
             # 导入目录也要先探测会话，过期时才会触发自动换票。
-            _room_access(http, context, _cookie_for(http, ROOM_ACCESS, required=True))
+            _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
     except MeterLookupError as exc:
         candidates = exc.candidates
         if live and isinstance(address, MeterAddress) and exc.reason == "no_match" and not directory:
@@ -383,7 +383,7 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
             "room": meter.room, "meter": meter.kind, "label": meter.label,
         }
         try:
-            read = partial(query_balance, http, room_ref, cookie=_cookie_for(http, ROOM_STATE, required=True), referer=context["referer"])
+            read = partial(query_balance, http, room_ref, cookie=_query_cookie(http, context, ROOM_STATE), referer=context["referer"])
             reading = read() if read_meter is None else read_meter(meter.roomverify, read)
             if reading.quantity is None:
                 raise ElectricityProtocolError("云缴费未返回该表电量。")
@@ -468,7 +468,7 @@ def _restore_jar(http: httpx.Client, context: dict, *, renew: bool = False) -> N
         raise ElectricityInputError("无法读取云缴费的分页面登录凭证。") from None
 
 
-def _cookie_for(http: httpx.Client, url, *, required=False) -> str:
+def _cookie_for(http: httpx.Client, url, *, required=False, require_session=False) -> str:
     request = httpx.Request("GET", url)
     http.cookies.set_cookie_header(request)
     selected = {}
@@ -476,10 +476,23 @@ def _cookie_for(http: httpx.Client, url, *, required=False) -> str:
         name, separator, value = part.strip().partition("=")
         if separator:
             selected.setdefault(name, value)  # 标准 Cookie jar 已按页面路径从长到短排列。
-    if required and not selected:
+    if (required and not selected) or (require_session and not selected.get("SESSION")):
         raise ElectricityExpiredError("该缴费页面的登录凭证已过期。")
     names = dict.fromkeys(c.name for c in http.cookies.jar)
     return "; ".join(f"{name}={selected[name]}" for name in names if name in selected)
+
+
+def _requires_session(context: dict) -> bool:
+    # Some older imported contexts use opaque Cookie names. Apply the SESSION
+    # check only to renewable logins that are known to contain this credential.
+    return bool(context.get("session_id")) and (
+        any(part.strip().startswith("SESSION=") for part in context["cookie"].split(";"))
+        or any(row[0] == "SESSION" for row in context.get("cookie_jar") or ())
+    )
+
+
+def _query_cookie(http: httpx.Client, context: dict, url: str) -> str:
+    return _cookie_for(http, url, required=True, require_session=_requires_session(context))
 
 
 def _cookie_snapshot(http: httpx.Client) -> dict:
@@ -518,6 +531,13 @@ def _http_client(deadline: float | None) -> httpx.Client:
 def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None, on_meter_error=str, read_meter=None) -> tuple[list[dict], dict]:
     with _http_client(deadline) as http:
         outcomes = query_address(http, address, context=context, on_meter_error=on_meter_error, read_meter=read_meter)
+        if _requires_session(context):
+            try:
+                _query_cookie(http, context, ROOM_STATE)
+            except ElectricityExpiredError:
+                # Keep the known credential in the saved context. A response
+                # may clear it even after returning a successful reading.
+                return outcomes, {}
         return outcomes, _cookie_snapshot(http)
 
 
@@ -577,13 +597,14 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
         context = _load_context(path)
         receipt_path = Path(f"{path}.renewal.json")
-        seen = _renewal_receipt(receipt_path).get("id")
+        can_refresh = auto_refresh and bool(context.get("session_id"))
+        seen = _renewal_receipt(receipt_path).get("id") if can_refresh else None
         if expected_scope is not None and _scope(context) != expected_scope:
             raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
     try:
         outcomes, cookies = _query_once(context, address, deadline, on_meter_error, read_meter)
     except ElectricityAuthError:
-        if not auto_refresh or not context.get("session_id"):
+        if not can_refresh:
             raise
         with file_transaction(path, timeout=_seconds_left(deadline, 30)):
             current = _load_context(path)
@@ -687,7 +708,7 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
             f"刷新电费登录态失败（HTTP {page.status_code}）。上游未返回可用会话，请稍后再试。"
         )}
     try:
-        _room_access(http, context, _cookie_for(http, ROOM_ACCESS, required=True), verify_exchange=True)
+        _room_access(http, context, _cookie_for(http, ROOM_ACCESS, require_session=True), verify_exchange=True)
     except ElectricityExpiredError:
         return report | {"recognized": False, "session_expired": True,
                          "reason": "换票后的会话未通过选房验证（HTTP 200）。"}

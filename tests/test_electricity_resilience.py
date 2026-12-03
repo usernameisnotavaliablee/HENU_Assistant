@@ -558,12 +558,14 @@ def test_legacy_and_scoped_jars_share_the_same_login_stamp():
     assert ec._auth_stamp(old) == ec._auth_stamp(jar)
 
 
-def test_time_expired_jar_renews_before_sending_anonymous_requests(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("cookie_path", "expires"), [("/", 1), ("/CloudPayment/bill", None)])
+def test_unusable_page_session_renews_even_with_another_cookie(tmp_path, monkeypatch, cookie_path, expires):
     from campus_core import electricity_client as ec
     from campus_core.atomic_io import atomic_write_json
     host, path = httpx.URL(ec.ORIGIN).host, tmp_path / "ctx"
     context = {**_context(), "cookie": "SESSION=old", "session_id": "renewable",
-               "cookie_jar": [["SESSION", "old", host, "/", False, 1]], "directory": [
+               "cookie_jar": [["SESSION", "old", host, cookie_path, True, expires],
+                              ["route", "ordinary", host, "/", True, None]], "directory": [
                    {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
                     "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
     atomic_write_json(path, context)
@@ -582,3 +584,46 @@ def test_time_expired_jar_renews_before_sending_anonymous_requests(tmp_path, mon
     monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
     assert ec.query_saved(path, "东苑26 638照明")[0]["quantity"] == 12
     assert calls == ["renew", "checkRoomCount.do", "getRoomState.do"]
+
+
+def test_valid_session_for_request_url_does_not_turn_http_403_into_expiry(tmp_path, monkeypatch):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+
+    path = tmp_path / "context.json"
+    atomic_write_json(path, {**_context(), "cookie": "SESSION=parent", "session_id": "renewable",
+        "cookie_jar": [["SESSION", "parent", ".17wanxiao.com", "/CloudPayment/user", True, None]]})
+
+    def school(request):
+        assert request.url.path == httpx.URL(ROOM_ACCESS).path
+        assert request.headers["Cookie"] == "SESSION=parent"
+        return httpx.Response(403)
+
+    monkeypatch.setattr(ec, "refresh_saved", lambda *a, **k: pytest.fail("真正的 403 不能续期"))
+    monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
+    with pytest.raises(ElectricityAccessDenied, match="HTTP 403"):
+        query_saved(path, "东苑26 638照明")
+
+
+@pytest.mark.parametrize(("renewable", "auto_refresh"), [(True, False), (False, True)])
+def test_plain_read_does_not_open_a_broken_renewal_receipt(tmp_path, monkeypatch, renewable, auto_refresh):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+
+    path = tmp_path / "context.json"
+    context = {**_context(), "directory": [
+        {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+         "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    if renewable:
+        context.update(session_id="renewable", cookie="SESSION=fixture")
+    atomic_write_json(path, context)
+    (tmp_path / "context.json.renewal.json").write_text("broken", encoding="utf-8")
+    requests = []
+
+    def school(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"businessData": {"useFlag": "1"}, "returncode": "100", "quantity": "12"})
+
+    monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
+    assert query_saved(path, "东苑26 638照明", auto_refresh=auto_refresh)[0]["quantity"] == 12
+    assert requests.count(httpx.URL(ec.ROOM_STATE).path) == 1
