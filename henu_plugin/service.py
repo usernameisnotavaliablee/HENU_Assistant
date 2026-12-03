@@ -158,16 +158,23 @@ def _electricity_context_path() -> Path | None:
     """运营者导入的云缴费上下文；相对路径以插件根目录为准。"""
     value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "")
     if not value:
-        with contextlib.suppress(FileNotFoundError):
-            for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-                key, sep, raw = line.partition("=")
-                if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
-                    try:
-                        value = (shlex.split(raw, comments=True) or [""])[0]
-                    except ValueError:
-                        raise electricity_client.ElectricityInputError(
-                            "电费配置 HENU_ELECTRICITY_CONTEXT 的引号不完整，请联系管理员。"
-                        ) from None
+        try:
+            lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = ()
+        except UnicodeError:
+            raise electricity_client.ElectricityInputError(
+                "无法按 UTF-8 读取电费配置，请联系管理员。"
+            ) from None
+        for line in lines:
+            key, sep, raw = line.partition("=")
+            if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
+                try:
+                    value = (shlex.split(raw, comments=True) or [""])[0]
+                except ValueError:
+                    raise electricity_client.ElectricityInputError(
+                        "电费配置 HENU_ELECTRICITY_CONTEXT 的引号不完整，请联系管理员。"
+                    ) from None
     return ENV_FILE.parent / Path(value.strip()).expanduser() if value.strip() else None
 
 

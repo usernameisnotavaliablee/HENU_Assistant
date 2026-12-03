@@ -17,7 +17,11 @@ def _context():
     }
 
 
-def test_broken_electricity_path_does_not_prevent_plugin_startup(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize(("config", "reason"), [
+    (b'HENU_ELECTRICITY_CONTEXT="incomplete\n', "HENU_ELECTRICITY_CONTEXT 的引号不完整"),
+    (b'HENU_ELECTRICITY_CONTEXT="incomplete\xff"\n', "无法按 UTF-8 读取电费配置"),
+])
+def test_broken_electricity_path_does_not_prevent_plugin_startup(monkeypatch, tmp_path, caplog, config, reason):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -26,7 +30,7 @@ def test_broken_electricity_path_does_not_prevent_plugin_startup(monkeypatch, tm
     from main import HenuAssistantPlugin
 
     path = tmp_path / ".env"
-    path.write_text('HENU_ELECTRICITY_CONTEXT="incomplete\n', encoding="utf-8")
+    path.write_bytes(config)
     monkeypatch.delenv("HENU_ELECTRICITY_CONTEXT", raising=False)
     monkeypatch.setattr(service, "ENV_FILE", path)
     modules = [(custom_events, "CustomEvents"), (schedule_reminders, "ScheduleReminders"),
@@ -43,7 +47,7 @@ def test_broken_electricity_path_does_not_prevent_plugin_startup(monkeypatch, tm
     for starter in starters:
         starter.assert_called_once_with(plugin)
         starter.return_value.start.assert_called_once_with()
-    assert "HENU_ELECTRICITY_CONTEXT 的引号不完整" in caplog.text
+    assert reason in caplog.text
     assert "incomplete" not in caplog.text
     assert not plugin.service._electricity_query({"text": "东苑26 638"})["success"]
 
@@ -492,6 +496,58 @@ def test_partial_403_keeps_other_reading():
     assert result[0]["quantity"] == 12 and "403" in result[1]["error"]
 
 
+@pytest.mark.parametrize("expired", ["air", "lamp"])
+@pytest.mark.parametrize("renewal", ["unavailable", "failed", "renewed", "expired_again"])
+def test_partial_auth_error_preserves_other_reading_and_only_retries_missing(
+    tmp_path, monkeypatch, expired, renewal,
+):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+    from henu_plugin.service import HenuPluginService
+
+    path = tmp_path / "context.json"
+    context = {**_context(), "cookie": "SESSION=old", "directory": [{
+        "campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+        "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    if renewal != "unavailable":
+        context["session_id"] = "renewable"
+    atomic_write_json(path, context)
+    reads, renewals = [], []
+
+    def school(request):
+        url = str(request.url).split("?", 1)[0]
+        if url == PAY_EXCHANGE:
+            renewals.append(url)
+            if renewal == "failed":
+                return httpx.Response(503)
+            return httpx.Response(302, headers={"Set-Cookie": "SESSION=fresh; Path=/", "Location": "/opened"})
+        if request.url.path == "/opened":
+            return httpx.Response(200)
+        if url == ROOM_ACCESS:
+            return httpx.Response(200, json={"businessData": {"useFlag": "1"}})
+        assert url == ec.ROOM_STATE
+        meter = request.url.params["roomverify"]
+        reads.append(meter)
+        if meter == expired and (request.headers["Cookie"] == "SESSION=old" or renewal == "expired_again"):
+            return httpx.Response(200, json={"returncode": "-600"})
+        quantity = "18" if meter == expired else "42"
+        return httpx.Response(200, json={"returncode": "100", "quantity": quantity, "quantityunit": "度"})
+
+    monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
+    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
+    result = HenuPluginService(tmp_path)._electricity_query({"text": "东苑26 638"})
+
+    assert result["success"]
+    lines = result["reply_text"].splitlines()
+    available, missing = ("照明", "空调") if expired == "air" else ("空调", "照明")
+    assert f"{available}：剩余 42 度" in lines
+    expected = {"unavailable": "登录态已失效", "failed": "HTTP 503",
+                "renewed": "剩余 18 度", "expired_again": "登录态已失效"}
+    assert any(line.startswith(f"{missing}：") and expected[renewal] in line for line in lines)
+    assert len(renewals) == (renewal != "unavailable")
+    assert reads == ["air", "lamp"] + ([expired] if renewal in {"renewed", "expired_again"} else [])
+
+
 def test_meter_keys_use_verified_directory_and_waiting_read_window():
     import time
     from unittest.mock import Mock
@@ -605,7 +661,7 @@ def test_valid_session_for_request_url_does_not_turn_http_403_into_expiry(tmp_pa
         query_saved(path, "东苑26 638照明")
 
 
-@pytest.mark.parametrize(("renewable", "auto_refresh"), [(True, False), (False, True)])
+@pytest.mark.parametrize(("renewable", "auto_refresh"), [(True, False), (False, True), (True, True)])
 def test_plain_read_does_not_open_a_broken_renewal_receipt(tmp_path, monkeypatch, renewable, auto_refresh):
     from campus_core import electricity_client as ec
     from campus_core.atomic_io import atomic_write_json
