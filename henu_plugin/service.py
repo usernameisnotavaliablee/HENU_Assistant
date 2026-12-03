@@ -23,8 +23,7 @@ from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure
 from henu_plugin.electricity_queue import ElectricityQueue, MeterReads
-from henu_plugin.electricity_replies import PendingReplies
-from henu_plugin.background import create_background_task
+from henu_plugin.electricity_replies import PendingReplies, journal_busy, retry_journal
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
     LIBRARY_QUERY_CACHE,
@@ -1062,8 +1061,8 @@ class HenuPluginService:
     async def _submit_electricity(self, plugin, path, scope, address, target, *, ticket=None, key=None):
         replies = PendingReplies(path)
 
-        def defer():
-            number = ticket if ticket is not None else replies.add(scope, address, target)
+        async def defer():
+            number = ticket if ticket is not None else await asyncio.to_thread(replies.add, scope, address, target)
             return partial(self._deliver_electricity, plugin, path, scope, target, number)
 
         query = partial(self._electricity_query, {}, address=address, path=path, scope=scope, admitted=time.monotonic())
@@ -1080,24 +1079,26 @@ class HenuPluginService:
         receipt = hashlib.sha256(repr((scope, target, sorted(reads))).encode()).hexdigest() if reads else None
         lock = self.electricity_delivery_locks.setdefault((path, receipt or ticket), asyncio.Lock())
 
-        async def retry(operation):
+        async def send():
             delay = 1
             while True:
                 try:
-                    value = operation()
-                    return await value if asyncio.iscoroutine(value) else value
+                    return await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
                 except Exception as exc:
                     electricity_failure(exc)
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 60)
 
-        await retry(partial(replies.remember, ticket, result))
-        async with lock:
-            if not receipt or not await retry(partial(replies.already_delivered, receipt)):
-                await retry(lambda: asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20))
-                if result.get("candidates"):
-                    self.electricity_choices.set((target, path, scope), result["candidates"])
-            await retry(partial(replies.remove, ticket, receipt))
+        try:
+            await retry_journal(replies.remember, ticket, result)
+            async with lock:
+                if not receipt or not await retry_journal(replies.already_delivered, receipt):
+                    await send()
+                    if result.get("candidates"):
+                        self.electricity_choices.set((target, path, scope), result["candidates"])
+                await retry_journal(replies.remove, ticket, receipt)
+        except Exception as exc:
+            electricity_failure(exc)
 
     async def recover_electricity(self, plugin):
         try:
@@ -1107,24 +1108,31 @@ class HenuPluginService:
             return
         if path is None:
             return
+        journal = PendingReplies(path)
         try:
-            rows = PendingReplies(path).pending()
+            rows = await asyncio.to_thread(journal.pending)
         except Exception as exc:
             electricity_failure(exc, registration=True)
-            async def retry():
-                await asyncio.sleep(1)
-                await self.recover_electricity(plugin)
-            task = create_background_task(plugin, retry())
-            self.electricity_queue.tasks.add(task)
-            task.add_done_callback(self.electricity_queue.tasks.discard)
+            if journal_busy(exc):
+                self.electricity_queue.start(plugin, self._retry_electricity_recovery(plugin, path, journal))
             return
+        await self._resume_electricity_replies(plugin, path, rows)
+
+    async def _retry_electricity_recovery(self, plugin, path, journal):
+        await asyncio.sleep(1)
+        try:
+            rows = await retry_journal(journal.pending)
+        except Exception as exc:
+            electricity_failure(exc, registration=True)
+            return
+        await self._resume_electricity_replies(plugin, path, rows)
+
+    async def _resume_electricity_replies(self, plugin, path, rows):
         for ticket, scope, address, target, result in rows:
             if result is None:
                 await self._submit_electricity(plugin, path, scope, address, target, ticket=ticket)
             else:
-                task = create_background_task(plugin, self._deliver_electricity(plugin, path, scope, target, ticket, result))
-                self.electricity_queue.tasks.add(task)
-                task.add_done_callback(self.electricity_queue.tasks.discard)
+                self.electricity_queue.start(plugin, self._deliver_electricity(plugin, path, scope, target, ticket, result))
 
     def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, admitted=None):
         try:

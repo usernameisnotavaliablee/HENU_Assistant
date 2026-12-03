@@ -32,7 +32,14 @@ class ElectricityQueue:
         self.running = set()
         self.jobs = {}
         self.tasks = set()
+        self.admissions = asyncio.Lock()
         self.cooldown = TTLCache(default_ttl=10)
+
+    def start(self, plugin, coroutine):
+        task = create_background_task(plugin, coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
 
     def _advance(self):
         while self.waiting and len(self.running) < self.workers:
@@ -50,56 +57,76 @@ class ElectricityQueue:
         return {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
 
     async def submit(self, plugin, key, target, query, defer, timeout, *, recovered=False):
+        try:
+            admission = self.start(plugin, self._admit(plugin, key, target, query, defer, timeout, recovered))
+        except Exception as exc:
+            return failure(exc, registration=True)
+        try:
+            job, receipt = await asyncio.shield(admission)
+            if receipt is not None:
+                return receipt
+            return await asyncio.shield(job.result)
+        except asyncio.CancelledError:
+            self.start(plugin, self._recover_cancelled(admission, target, defer))
+            raise
+
+    async def _admit(self, plugin, key, target, query, defer, timeout, recovered):
+        async with self.admissions:
+            return await self._register(plugin, key, target, query, defer, timeout, recovered)
+
+    async def _register(self, plugin, key, target, query, defer, timeout, recovered):
         job = self.jobs.get(key)
         if job is not None:
             if job.recipients.get(target) is None:
                 try:
                     was_inline = target in job.recipients
-                    job.recipients[target] = defer()
+                    job.recipients[target] = await defer()
                     if was_inline and not job.result.done():
                         # Now both turns get a receipt and the one durable ticket sends the reading.
                         job.result.set_result(self._receipt(job))
                 except Exception as exc:
-                    return failure(exc, registration=True)
-            return self._receipt(job)
+                    return None, failure(exc, registration=True)
+            return None, self._receipt(job)
         if not recovered and self.cooldown.get((key, target)):
-            return {"success": False, "msg": "这块表刚查过，请 10 秒后再试。"}
+            return None, {"success": False, "msg": "这块表刚查过，请 10 秒后再试。"}
         if not recovered and len(self.running) >= self.workers and len(self.waiting) >= self.capacity:
-            return failure(RuntimeError("queue full"), registration=True)
+            return None, failure(RuntimeError("queue full"), registration=True)
 
         loop = asyncio.get_running_loop()
         inline = not recovered and len(self.running) < self.workers and not self.waiting
         job = Job(key, asyncio.Event(), loop.create_future())
         try:
-            task = create_background_task(plugin, self._run(job, query, timeout))
+            task = self.start(plugin, self._run(job, query, timeout))
             try:
-                job.recipients[target] = None if inline else defer()
-            except Exception:
+                job.recipients[target] = None if inline else await defer()
+            except BaseException:
                 task.cancel()
                 raise
         except Exception as exc:
-            return failure(exc, registration=True)
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+            return None, failure(exc, registration=True)
         self.jobs[key] = job
         self.waiting.append(job)
         self._advance()
         if not inline:
-            return self._receipt(job)
-        try:
-            return await asyncio.shield(job.result)
-        except asyncio.CancelledError:
-            # The calling turn went away while the reading was in progress.
+            return None, self._receipt(job)
+        return job, None
+
+    async def _recover_cancelled(self, admission, target, defer):
+        job, _ = await admission
+        if job is None:
+            return
+        async with self.admissions:
             if job.recipients.get(target) is not None:
-                raise
-            deliver = defer()
-            if job.result.done():
-                task = create_background_task(plugin, deliver(job.result.result()))
-                self.tasks.add(task)
-                task.add_done_callback(self.tasks.discard)
-            else:
+                return
+            try:
+                deliver = await defer()
+            except Exception as exc:
+                failure(exc, registration=True)
+                return
+            if not job.result.done():
                 job.recipients[target] = deliver
-            raise
+                return
+        await deliver(job.result.result())
 
     async def _run(self, job, query, timeout):
         await job.start.wait()
@@ -110,13 +137,14 @@ class ElectricityQueue:
             result = await asyncio.wait_for(asyncio.shield(future), timeout)
         except Exception as exc:
             result = failure(exc)
-        del self.jobs[job.key]
-        for target in job.recipients:
-            if result.get("success"):
-                self.cooldown.set((job.key, target), True)
-        if not job.result.done():
-            job.result.set_result(result)
-        sends = asyncio.gather(*(send(result) for send in job.recipients.values() if send))
+        async with self.admissions:
+            del self.jobs[job.key]
+            for target in job.recipients:
+                if result.get("success"):
+                    self.cooldown.set((job.key, target), True)
+            if not job.result.done():
+                job.result.set_result(result)
+            sends = asyncio.gather(*(send(result) for send in job.recipients.values() if send))
         try:
             # A timed-out network thread still occupies its slot until it really exits.
             if future is not None:

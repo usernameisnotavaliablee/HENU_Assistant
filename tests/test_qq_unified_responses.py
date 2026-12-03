@@ -1063,3 +1063,89 @@ def test_restart_sends_one_matching_saved_legacy_reading(harness, monkeypatch, t
     assert not book.pending()
     school.assert_not_called()
     harness.plugin.send_message.assert_awaited_once()
+
+
+def test_locked_queue_registration_keeps_other_chat_turns_responsive(harness, monkeypatch, tmp_path):
+    from threading import Event
+    from henu_plugin.electricity_replies import PendingReplies
+
+    started, release = Event(), Event()
+
+    def school(path, address, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return reading(address.number)
+
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+    journal = PendingReplies(tmp_path / "operator.json")
+
+    async def run():
+        first = asyncio.create_task(call("甲", "electricity 东苑26 101"))
+        assert await asyncio.to_thread(started.wait, 1)
+        try:
+            with journal.connect() as db:
+                db.execute("BEGIN EXCLUSIVE")
+                requests = [asyncio.create_task(call(f"同学{i}", "electricity 东苑26 101")) for i in range(10)]
+                await asyncio.sleep(0.02)
+                assert any(not request.done() for request in requests)
+                responses = await asyncio.gather(*requests)
+                assert all(reply.get("error_code") == "electricity_busy" and not reply.get("queued") for reply in responses)
+            accepted = await call("乙", "electricity 东苑26 101")
+            assert accepted["queued"]
+        finally:
+            release.set()
+        await first
+        await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    assert journal.pending() == []
+    harness.plugin.send_message.assert_awaited_once()
+
+
+def test_bad_saved_replies_are_quarantined_and_good_reply_still_sends(harness, monkeypatch, tmp_path, caplog):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+
+    school = Mock()
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    journal, scope = PendingReplies(path), saved_scope(path)
+    address = parse_meter_text("东苑26 101")
+    invalid_json = journal.add(scope, address, ("bot", "甲"))
+    invalid_route = journal.add(scope, address, ("bot", "乙"))
+    good = journal.add(scope, address, ("bot", "丙"))
+    journal.remember(good, {"success": True, "reply_text": "照明：剩余 12 度"})
+    with journal.connect() as db:
+        db.execute("UPDATE replies SET result=? WHERE id=?", ("broken-json", invalid_json))
+        db.execute("UPDATE replies SET sender=? WHERE id=?", (b"\xff", invalid_route))
+
+    async def run():
+        for _ in range(2):
+            await service.recover_electricity(harness.plugin)
+            await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    with journal.connect() as db:
+        quarantine = db.execute("SELECT id, feedback FROM quarantined_replies ORDER BY id").fetchall()
+        assert db.execute("SELECT id FROM replies ORDER BY id").fetchall() == [(invalid_json,), (invalid_route,)]
+    assert [ticket for ticket, _ in quarantine] == [invalid_json, invalid_route]
+    assert all(caplog.text.count(feedback) == 1 for _, feedback in quarantine)
+    assert "broken-json" not in caplog.text
+    assert harness.plugin.send_message.await_args.args[2] == "丙"
+    harness.plugin.send_message.assert_awaited_once()
+    school.assert_not_called()
+
+
+def test_permanent_journal_failure_does_not_schedule_recovery_loop(harness, monkeypatch, tmp_path):
+    from henu_plugin.electricity_replies import PendingReplies
+
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, Mock())
+    journal = PendingReplies(tmp_path / "operator.json")
+    journal.path.write_text("not a SQLite database", encoding="utf-8")
+
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        assert not service.electricity_queue.tasks
+
+    asyncio.run(run())
+    harness.plugin.send_message.assert_not_awaited()

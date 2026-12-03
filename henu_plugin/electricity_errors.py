@@ -25,8 +25,10 @@ def _source_version(filename):
         return "unknown"
 
 
-def failure(exc, *, registration=False):
-    if registration:
+def failure(exc, *, registration=False, ticket=None):
+    if ticket is not None:
+        number, code, wording = 302, "electricity_reply_record", "电费回信记录损坏，已留存待管理员处理。"
+    elif registration:
         number, code, wording = 101, "electricity_busy", "这次没能排进队列，请联系管理员。"
     elif isinstance(exc, (TimeoutError, ec.ElectricityTimeout)):
         number, code, wording = 102, "electricity_timeout", "本次电费查询超时，请稍后再试。"
@@ -55,9 +57,9 @@ def failure(exc, *, registration=False):
     file, _, _ = sites[-1]
     location = " > ".join(f"{p.name}.{name}:{line}" for p, name, line in sites)
     # Only fixed application messages and exception metadata. Never print exception args from I/O.
-    log.warning("feedback=%s time=%s version=%s file=%s steps=%s cause=%s errno=%s reason=%s",
+    log.warning("feedback=%s time=%s version=%s file=%s steps=%s cause=%s errno=%s ticket=%s reason=%s",
                 feedback, datetime.now(timezone.utc).isoformat(), _source_version(str(file)),
                 file.relative_to(ROOT) if file.is_relative_to(ROOT) else file.name,
-                location, type(exc).__name__, getattr(exc, "errno", None), wording)
+                location, type(exc).__name__, getattr(exc, "errno", None), ticket, wording)
     return {"success": False, "error_code": code, "feedback_id": feedback, "msg": wording,
             "reply_text": f"{wording}\n反馈号：{feedback}"}
