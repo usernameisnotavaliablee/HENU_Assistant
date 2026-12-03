@@ -1254,3 +1254,52 @@ def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatc
         assert db.execute("SELECT receipt FROM delivered").fetchall() == []
     assert state == "uncertain" and feedback in caplog.text and "QQ 回信送达待确认" in caplog.text
     school.assert_not_called()
+
+
+@pytest.mark.parametrize("schedule_first", [None, True, False])
+def test_unselected_official_room_list_replaces_copied_model_options(
+    harness, monkeypatch, tmp_path, schedule_first,
+):
+    from campus_core.electricity_client import ElectricityLookupError
+    from campus_core.electricity_meter import LookupCandidate
+    from henu_plugin.storage_adapter import PluginStorageAdapter
+
+    def school(path, address, **kwargs):
+        if address.number == "100":
+            raise ElectricityLookupError("请选择宿舍", (
+                LookupCandidate("金明", "东苑26", "101", "东苑26 101照明 --floor 1"),
+                LookupCandidate("金明", "东苑26", "102", "东苑26 102照明 --floor 2"),
+            ))
+        return reading(address.number)
+
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    monkeypatch.setattr(PluginStorageAdapter, "_shared_temp_dir", tmp_path)
+    service._tool_dispatch["schedule_query"] = lambda params: week_payload()
+
+    async def run():
+        async def tool(command):
+            return await harness.tool.call({"command": command}, harness.session, 1)
+
+        if schedule_first is True:
+            assert (await tool("schedule week"))["success"]
+        options = await tool("electricity 东苑26 100照明")
+        if schedule_first is False:
+            assert (await tool("schedule week"))["success"]
+
+        ctx = harness.context(1)
+        copied = options["reply_text"].replace("电费 东苑26 102照明 --floor 2", "`电费 东苑26 102照明 --floor 2`")
+        ctx.event.response_text = copied if schedule_first is None else "明天有数据结构。\n\n" + copied
+        await harness.listener.present(ctx)
+        replies = [call.args[0].root[0].text for call in ctx.reply.call_args_list] + [ctx.event.reply[0]["text"]]
+
+        assert sum(reply.count("电费 东苑26 101照明 --floor 1") for reply in replies) == 1
+        assert sum(reply.count("电费 东苑26 102照明 --floor 2") for reply in replies) == 1
+        assert "宿舍电费" in replies[-1] and "回复编号" in replies[-1]
+        if schedule_first is None:
+            assert len(replies) == 1
+        else:
+            assert len(replies) == 2 and "明天有数据结构" in replies[0]
+        selected = await harness.tool.call({"command": "electricity select 2"}, harness.session, 2)
+        assert "102室" in selected["reply_text"]
+
+    asyncio.run(run())

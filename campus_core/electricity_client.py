@@ -399,12 +399,17 @@ def _attempt_meter(http, context, meter, read_meter):
     room_ref = meter.query_params(
         schoolcode=context["schoolcode"], pay_pro_id=context["payProId"], business_type=context["businesstype"],
     )
-    try:
-        read = partial(query_balance, http, room_ref, cookie=_query_cookie(http, context, ROOM_STATE), referer=context["referer"])
-        reading = read() if read_meter is None else read_meter(meter.roomverify, read)
+    def read():
+        reading = query_balance(http, room_ref, cookie=cookie, referer=context["referer"])
         if reading.quantity is None:
             raise ElectricityProtocolError("云缴费未返回该表电量。")
-    except (ElectricityAuthError, ElectricityNetworkError, ElectricityProtocolError, ElectricityAccessDenied) as exc:
+        return reading
+
+    try:
+        cookie = _query_cookie(http, context, ROOM_STATE)
+        reading = read() if read_meter is None else read_meter(meter.roomverify, read)
+    except (ElectricityAuthError, ElectricityInputError, ElectricityNetworkError,
+            ElectricityProtocolError, ElectricityAccessDenied) as exc:
         return _MeterAttempt(meter, error=exc)
     return _MeterAttempt(meter, reading=reading)
 

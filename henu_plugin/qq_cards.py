@@ -727,6 +727,7 @@ async def stage_card(plugin: Any, session: Any, query_id: int, result: dict) -> 
         cli = result.get("cli") if isinstance(result.get("cli"), dict) else {}
         result_id = str(cli.get("command") or cli.get("resolved_tool") or result.get("_resolved_tool_name") or "henu_cli")
         await proxy.set_query_var('_henu_presentation', None)
+        choice_ref = None
         if result.get('confirmation_required'):
             from henu_plugin.qq_buttons import confirmation_actions, envelope
             wire = await confirmation_actions(plugin, bot, session, query_id)
@@ -742,9 +743,14 @@ async def stage_card(plugin: Any, session: Any, query_id: int, result: dict) -> 
         else:
             result['display_ref'] = store.capture(key, query_id, snapshot, image=image, reserved=reserved)
             pages = cache(plugin).stage(key, query_id, result_id, result_card(result).pages())
+            if result.get("_electricity_choice_key"):
+                choice_ref = result['display_ref']
+            elif (cli.get("resolved_tool") != "electricity_query" and isinstance(previous, dict)
+                  and previous.get("owner") == list(key)):
+                choice_ref = previous.get("electricity_choice_ref")
         await proxy.set_query_var("_henu_card", {
             "owner": list(key), "page": pages[0],
-            "electricity_choice_ref": result.get("display_ref") if result.get("_electricity_choice_key") else None,
+            "electricity_choice_ref": choice_ref,
             "authoritative": authoritative,
             # Exact menu shortcuts read page directly. Read results, including a
             # failed subquery, leave room for synthesis and necessary followups.
@@ -797,6 +803,24 @@ def _activate_room_choice(plugin, owner, query_id, ref):
         if choice and choice[0][0] == (owner[0], owner[3]):
             key, candidates = choice
             plugin.service.electricity_choices.set(key, candidates)
+
+
+def _without_copied_room_choices(answer, asset):
+    def comparable(line):
+        line = unicodedata.normalize("NFKC", line).strip()
+        line = re.sub(r"\\([\\*_`#\[\]().-])", r"\1", line)
+        line = re.sub(r"^(?:[>#-]+|\d+[.、)])\s*", "", line)
+        return re.sub(r"[\s*`_]", "", line).strip("。；;")
+
+    _, candidates = asset.electricity_choices
+    choices = {comparable("电费 " + item["command_text"]) for item in candidates}
+    lines = [(line, comparable(line)) for line in answer.splitlines()]
+    if not any(text in choices for _, text in lines):
+        return answer
+    copied = {comparable(line) for line in (*asset.card.lines, PREFIX + asset.card.title, asset.card.status)}
+    copied.update(choices)
+    text = "\n".join(line for line, normalized in lines if normalized not in copied)
+    return re.sub(r"(?m)^```[^\n]*\n\s*```[ \t]*$", "", text).strip()
 
 
 async def _deliver_presentation(ctx, plugin, owner):
@@ -888,12 +912,12 @@ async def present_card(ctx, *, plugin: Any = None):
         answer = str(getattr(ctx.event, "response_text", "") or "").strip()
         ref = card.get("electricity_choice_ref")
         if ref and plugin is not None:
-            # Without an explicit card selection, show the official list alongside the agent's answer.
             from henu_plugin.presentation import presentations
-            official = presentations(plugin).asset(owner, ctx.query_id, ref).card.pages()[0]
-            pages = agent_answer_pages(answer) if answer else []
-            if pages and official not in pages:
-                await ctx.reply(card_chain(pages[0]))
+            asset = presentations(plugin).asset(owner, ctx.query_id, ref)
+            official = asset.card.pages()[0]
+            answer = _without_copied_room_choices(answer, asset)
+            if answer:
+                await ctx.reply(card_chain(agent_answer_pages(answer)[0]))
             if not await _finish_card(ctx, plugin, owner, official):
                 _activate_room_choice(plugin, owner, ctx.query_id, ref)
             return

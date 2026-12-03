@@ -496,6 +496,28 @@ def test_partial_403_keeps_other_reading():
     assert result[0]["quantity"] == 12 and "403" in result[1]["error"]
 
 
+@pytest.mark.parametrize("malformed", ["line\nbreak", "x" * 4097])
+def test_bad_meter_reference_does_not_hide_the_valid_reading(tmp_path, monkeypatch, malformed):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+
+    path = tmp_path / "context.json"
+    atomic_write_json(path, {**_context(), "directory": [
+        {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+         "rooms": [{"id": "air", "name": "638房间"}, {"id": malformed, "name": "26638房间"}]}]})
+
+    def school(request):
+        assert request.url.params["roomverify"] == "air"
+        return httpx.Response(200, json={"returncode": "100", "quantity": "42", "quantityunit": "度"})
+
+    monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
+    results = query_saved(path, "东苑26 638")
+    assert results[0]["quantity"] == 42
+    assert "房间参数必须来自官方用电页" in results[1]["error"]
+    with pytest.raises(ec.ElectricityInputError, match="房间参数必须来自官方用电页"):
+        query_saved(path, "东苑26 638照明")
+
+
 @pytest.mark.parametrize("expired", ["air", "lamp"])
 @pytest.mark.parametrize("renewal", ["unavailable", "failed", "renewed", "expired_again"])
 def test_partial_auth_error_preserves_other_reading_and_only_retries_missing(
