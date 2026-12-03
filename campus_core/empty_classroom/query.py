@@ -84,11 +84,16 @@ def sync_schedule(
                 )
 
     # 加锁刷新
-    locks_dir = get_locks_dir()
-    lock_path = lock_path_for(term_code, campus_code, building_code, locks_dir)
-    lock = FileLock(lock_path, timeout=LOCK_TIMEOUT_SECONDS)
+    lock_error = "另一刷新任务正在进行中"
+    try:
+        lock_path = lock_path_for(term_code, campus_code, building_code, get_locks_dir())
+        lock = FileLock(lock_path, timeout=LOCK_TIMEOUT_SECONDS)
+        acquired = lock.acquire()
+    except PermissionError:
+        acquired = False
+        lock_error = "没有课表刷新锁的访问权限"
 
-    if not lock.acquire():
+    if not acquired:
         # 无法获取锁，尝试返回旧缓存
         parsed = load_parsed_schedule(term_code, campus_code, building_code)
         if parsed:
@@ -100,7 +105,7 @@ def sync_schedule(
                 room_count=len(parsed.get("classrooms", [])),
                 schedule_cell_count=len(parsed.get("cells", [])),
                 updated_at="",
-                error="另一刷新任务正在进行中，返回旧缓存",
+                error=f"{lock_error}，返回旧缓存",
             )
         return SyncResult(
             term_code=term_code,
@@ -110,7 +115,7 @@ def sync_schedule(
             room_count=0,
             schedule_cell_count=0,
             updated_at=now,
-            error="无法获取刷新锁且无旧缓存",
+            error=f"{lock_error}，且无旧缓存",
         )
 
     try:
@@ -342,8 +347,8 @@ def query_free_classrooms(
             refresh_errors.append(
                 f"{bld_campus}/{bld_code}: {sync_result.error}"
             )
-        else:
-            live_checked = True
+        if sync_result.sync_status != "failed":
+            live_checked = live_checked or not sync_result.error
             parsed = load_parsed_schedule(term_code, bld_campus, bld_code)
             if parsed:
                 if parsed.get("parse_errors"):

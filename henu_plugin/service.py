@@ -162,7 +162,12 @@ def _electricity_context_path() -> Path | None:
             for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
                 key, sep, raw = line.partition("=")
                 if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
-                    value = (shlex.split(raw, comments=True) or [""])[0]
+                    try:
+                        value = (shlex.split(raw, comments=True) or [""])[0]
+                    except ValueError:
+                        raise electricity_client.ElectricityInputError(
+                            "电费配置 HENU_ELECTRICITY_CONTEXT 的引号不完整，请联系管理员。"
+                        ) from None
     return ENV_FILE.parent / Path(value.strip()).expanduser() if value.strip() else None
 
 
@@ -1088,7 +1093,11 @@ class HenuPluginService:
             await retry(partial(replies.remove, ticket, receipt))
 
     async def recover_electricity(self, plugin):
-        path = _electricity_context_path()
+        try:
+            path = _electricity_context_path()
+        except (electricity_client.ElectricityInputError, OSError, RuntimeError) as exc:
+            electricity_failure(exc)
+            return
         if path is None:
             return
         try:
@@ -1111,10 +1120,10 @@ class HenuPluginService:
                 task.add_done_callback(self.electricity_queue.tasks.discard)
 
     def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, admitted=None):
-        path = path or _electricity_context_path()
-        if path is None:
-            return electricity_failure(electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。"))
         try:
+            path = path or _electricity_context_path()
+            if path is None:
+                raise electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。")
             read_receipts = []
             kwargs = {"expected_scope": scope} if scope is not None else {}
             if admitted is not None:

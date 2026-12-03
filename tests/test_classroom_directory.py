@@ -43,6 +43,31 @@ def test_query_preserves_school_ids_without_treating_uncovered_rooms_as_free(tmp
     assert cached['freshness']['roomStates']['catalogUncovered'] == proof['catalogUncovered']
 
 
+def test_refresh_lock_denial_returns_timetable_cache_with_reason(tmp_path, monkeypatch, school_client):
+    from campus_core import storage_paths
+
+    monkeypatch.setattr(storage_paths, '_BASE_DIR', tmp_path)
+    args = dict(client=school_client, term_code='2026,0', week=9, day_of_week=2, period=2,
+                campus_code='02', building_code='21', freshness='live')
+    live = query.query_free_classrooms(**args).to_dict()
+
+    acquire = query.FileLock.acquire
+
+    def deny(lock):
+        if lock._lock_path.parent == query.get_locks_dir():
+            raise PermissionError('synthetic lock denial')
+        return acquire(lock)
+
+    monkeypatch.setattr(query.FileLock, 'acquire', deny)
+    school_client.fetch_schedule_html = lambda **kw: pytest.fail('刷新锁不可用时禁止重查')
+    cached = query.query_free_classrooms(**args).to_dict()
+    assert cached['rooms'] == live['rooms']
+    assert cached['freshness']['refreshFailed']
+    assert '没有课表刷新锁的访问权限，返回旧缓存' in cached['freshness']['refreshErrors'][0]
+    assert not cached['freshness']['liveChecked']
+    assert not cached['freshness']['roomStates']['complete']
+
+
 def test_optional_directory_failure_does_not_discard_valid_course_result(tmp_path, monkeypatch, school_client):
     from campus_core import storage_paths
     monkeypatch.setattr(storage_paths, '_BASE_DIR', tmp_path)

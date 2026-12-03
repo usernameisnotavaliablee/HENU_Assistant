@@ -17,6 +17,48 @@ def _context():
     }
 
 
+def test_broken_electricity_path_does_not_prevent_plugin_startup(monkeypatch, tmp_path, caplog):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from henu_plugin import custom_events, library_automation, library_seat_alerts, schedule_reminders, service
+    from main import HenuAssistantPlugin
+
+    path = tmp_path / ".env"
+    path.write_text('HENU_ELECTRICITY_CONTEXT="incomplete\n', encoding="utf-8")
+    monkeypatch.delenv("HENU_ELECTRICITY_CONTEXT", raising=False)
+    monkeypatch.setattr(service, "ENV_FILE", path)
+    modules = [(custom_events, "CustomEvents"), (schedule_reminders, "ScheduleReminders"),
+               (library_automation, "LibraryAutomation"), (library_seat_alerts, "LibrarySeatAlerts")]
+    starters = []
+    for module, name in modules:
+        starter = Mock()
+        monkeypatch.setattr(module, name, starter)
+        starters.append(starter)
+
+    plugin = SimpleNamespace()
+    asyncio.run(HenuAssistantPlugin.initialize(plugin))
+
+    for starter in starters:
+        starter.assert_called_once_with(plugin)
+        starter.return_value.start.assert_called_once_with()
+    assert "HENU_ELECTRICITY_CONTEXT 的引号不完整" in caplog.text
+    assert "incomplete" not in caplog.text
+    assert not plugin.service._electricity_query({"text": "东苑26 638"})["success"]
+
+
+def test_electricity_lock_permission_error_fails_immediately(monkeypatch, tmp_path):
+    from campus_core.empty_classroom.lock import FileLock
+
+    def deny(*args):
+        raise PermissionError("synthetic lock denial")
+
+    monkeypatch.setattr(FileLock, "acquire", deny)
+    with pytest.raises(PermissionError):
+        query_saved(tmp_path / "context.json", "东苑26 638")
+
+
 def test_use_flag_zero_is_access_denied_not_auth():
     def handle(request):
         assert str(request.url).split("?", 1)[0] == ROOM_ACCESS
