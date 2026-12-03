@@ -20,7 +20,7 @@ import mcp_server
 from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
-from henu_plugin.electricity_errors import failure as electricity_failure
+from henu_plugin.electricity_errors import failure as electricity_failure, reply_feedback_id
 from henu_plugin.electricity_queue import DeferredReply, ElectricityQueue, MeterReads
 from henu_plugin.electricity_replies import PendingReplies, journal_busy, qq_send_rejected, read_receipt, retry_journal
 from henu_plugin.cache import (
@@ -1116,16 +1116,16 @@ class HenuPluginService:
         replies = PendingReplies(path)
         message = card_chain(result.get("reply_text") or result["msg"])
         receipt = read_receipt(scope, target, result) or f"ticket:{ticket}"
+        feedback = reply_feedback_id()
 
         try:
             delay = 1
-            while await retry_journal(replies.claim_reply, ticket, receipt, result, reader):
+            while await retry_journal(replies.claim_reply, ticket, receipt, result, reader, feedback):
                 try:
                     await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
                 except Exception as exc:
                     if not qq_send_rejected(exc):
-                        report = electricity_failure(exc, ticket=ticket, delivery_unknown=True)
-                        await retry_journal(replies.mark_uncertain, receipt, report["feedback_id"])
+                        electricity_failure(exc, ticket=ticket, delivery_unknown=True, feedback_id=feedback)
                         return
                     electricity_failure(exc)
                     await retry_journal(replies.release_unsent, receipt)

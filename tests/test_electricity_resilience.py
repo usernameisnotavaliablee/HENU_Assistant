@@ -496,6 +496,35 @@ def test_partial_403_keeps_other_reading():
     assert result[0]["quantity"] == 12 and "403" in result[1]["error"]
 
 
+def test_optional_cookie_write_failure_keeps_partial_reading(tmp_path, monkeypatch, caplog):
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+
+    path = tmp_path / "context.json"
+    atomic_write_json(path, {**_context(), "directory": [
+        {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+         "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]})
+    original = path.read_bytes()
+
+    def school(request):
+        if request.url.params["roomverify"] == "lamp":
+            return httpx.Response(503)
+        return httpx.Response(200, json={"returncode": "100", "quantity": "74", "quantityunit": "度"},
+                              headers={"Set-Cookie": "TEST=rotated; Path=/"})
+
+    def deny(*args):
+        raise PermissionError("synthetic private filesystem message")
+
+    monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
+    monkeypatch.setattr(ec, "atomic_write_json", deny)
+    results = query_saved(path, "东苑26 638")
+    assert results[0]["quantity"] == 74
+    assert "503" in results[1]["error"]
+    assert path.read_bytes() == original
+    assert "feedback=电费-Cookie-" in caplog.text
+    assert "rotated" not in caplog.text and "synthetic private filesystem message" not in caplog.text
+
+
 @pytest.mark.parametrize("malformed", ["line\nbreak", "x" * 4097])
 def test_bad_meter_reference_does_not_hide_the_valid_reading(tmp_path, monkeypatch, malformed):
     from campus_core import electricity_client as ec

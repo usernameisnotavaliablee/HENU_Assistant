@@ -14,7 +14,7 @@ import httpx
 from langbot_plugin.entities.io.errors import ActionCallError
 
 from campus_core.electricity_meter import MeterAddress
-from henu_plugin.electricity_errors import failure
+from henu_plugin.electricity_errors import failure, reply_feedback_id
 
 
 def journal_busy(exc):
@@ -171,7 +171,7 @@ class PendingReplies:
                 "INSERT OR IGNORE INTO reply_claims VALUES (?, 'inline', NULL, unixepoch())", (receipt,)
             ).rowcount)
 
-    def claim_reply(self, ticket, receipt, result, reader=None):
+    def claim_reply(self, ticket, receipt, result, reader=None, feedback=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM replies WHERE id=?", (ticket,)).fetchone():
@@ -189,17 +189,16 @@ class PendingReplies:
             if self._has_delivery(db, receipt) or state == ("inline",):
                 self._clear_tickets(db, receipt)
                 return False
+            # Persist uncertainty before entering the transport. A terminated
+            # process may have handed the message to QQ without seeing its ACK.
             return bool(db.execute(
-                "INSERT OR IGNORE INTO reply_claims VALUES (?, 'sending', NULL, unixepoch())", (receipt,)
+                "INSERT OR IGNORE INTO reply_claims VALUES (?, 'uncertain', ?, unixepoch())",
+                (receipt, feedback or reply_feedback_id()),
             ).rowcount)
 
     def release_unsent(self, receipt):
         with self.connect() as db:
-            db.execute("DELETE FROM reply_claims WHERE receipt=? AND state='sending'", (receipt,))
-
-    def mark_uncertain(self, receipt, feedback):
-        with self.connect() as db:
-            db.execute("UPDATE reply_claims SET state='uncertain', feedback=? WHERE receipt=?", (feedback, receipt))
+            db.execute("DELETE FROM reply_claims WHERE receipt=? AND state IN ('sending','uncertain')", (receipt,))
 
     def finish(self, receipt):
         with self.connect() as db:
@@ -227,6 +226,9 @@ class PendingReplies:
             return []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            for (receipt,) in db.execute("SELECT receipt FROM reply_claims WHERE state='sending'").fetchall():
+                db.execute("UPDATE reply_claims SET state='uncertain', feedback=? WHERE receipt=?",
+                           (reply_feedback_id(), receipt))
             candidates = db.execute("""SELECT id, CAST(scope AS BLOB), CAST(address AS BLOB),
                 CAST(bot AS BLOB), CAST(sender AS BLOB), CAST(result AS BLOB) FROM replies
                 WHERE id NOT IN (SELECT id FROM quarantined_replies)

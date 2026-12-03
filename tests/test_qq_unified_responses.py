@@ -1376,9 +1376,9 @@ def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatc
     school.assert_not_called()
 
 
-@pytest.mark.parametrize("schedule_first", [None, True, False])
+@pytest.mark.parametrize(("schedule_first", "select_schedule"), [(None, False), (True, False), (False, False), (False, True)])
 def test_unselected_official_room_list_replaces_copied_model_options(
-    harness, monkeypatch, tmp_path, schedule_first,
+    harness, monkeypatch, tmp_path, schedule_first, select_schedule,
 ):
     from campus_core.electricity_client import ElectricityLookupError
     from campus_core.electricity_meter import LookupCandidate
@@ -1404,7 +1404,12 @@ def test_unselected_official_room_list_replaces_copied_model_options(
             assert (await tool("schedule week"))["success"]
         options = await tool("electricity 东苑26 100照明")
         if schedule_first is False:
-            assert (await tool("schedule week"))["success"]
+            schedule = await tool("schedule week")
+            assert schedule["success"]
+        if select_schedule:
+            plan = {"cards": [{"ref": schedule["display_ref"]}],
+                    "note": "明天有数据结构。\n" + options["reply_text"]}
+            assert (await harness.presenter.call(plan, harness.session, 1))["success"]
 
         ctx = harness.context(1)
         copied = options["reply_text"].replace("电费 东苑26 102照明 --floor 2", "`电费 东苑26 102照明 --floor 2`")
@@ -1417,9 +1422,43 @@ def test_unselected_official_room_list_replaces_copied_model_options(
         assert "宿舍电费" in replies[-1] and "回复编号" in replies[-1]
         if schedule_first is None:
             assert len(replies) == 1
+        elif select_schedule:
+            assert "本周课表" in "\n".join(replies) and "明天有数据结构" in "\n".join(replies)
         else:
             assert len(replies) == 2 and "明天有数据结构" in replies[0]
         selected = await harness.tool.call({"command": "electricity select 2"}, harness.session, 2)
         assert "102室" in selected["reply_text"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_reply_claim_stays_uncertain_after_restart(harness, monkeypatch, tmp_path, legacy):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+
+    school = Mock()
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    journal = PendingReplies(path)
+    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+    result = {"success": True, "reply_text": "照明：剩余 12 度"}
+    receipt = f"ticket:{ticket}"
+    assert journal.claim_reply(ticket, receipt, result)
+    with journal.connect() as db:
+        if legacy:
+            db.execute("UPDATE reply_claims SET state='sending', feedback=NULL")
+        original_feedback, = db.execute("SELECT feedback FROM reply_claims WHERE receipt=?", (receipt,)).fetchone()
+
+    async def run():
+        for _ in range(2):
+            await service.recover_electricity(harness.plugin)
+            assert not service.electricity_queue.tasks
+
+    asyncio.run(run())
+    with journal.connect() as db:
+        state, feedback = db.execute("SELECT state, feedback FROM reply_claims WHERE receipt=?", (receipt,)).fetchone()
+    assert state == "uncertain" and feedback.startswith("电费-303-")
+    assert legacy or feedback == original_feedback
+    harness.plugin.send_message.assert_not_awaited()
+    school.assert_not_called()

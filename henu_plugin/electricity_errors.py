@@ -25,7 +25,15 @@ def _source_version(filename):
         return "unknown"
 
 
-def failure(exc, *, registration=False, ticket=None, delivery_unknown=False):
+def _feedback_id(number):
+    return f"电费-{number}-{uuid4().hex[:16].upper()}"
+
+
+def reply_feedback_id():
+    return _feedback_id(303)
+
+
+def failure(exc, *, registration=False, ticket=None, delivery_unknown=False, feedback_id=None):
     if delivery_unknown:
         number, code, wording = 303, "electricity_reply_unknown", "QQ 回信送达待确认，已保留票据。"
     elif ticket is not None:
@@ -44,7 +52,7 @@ def failure(exc, *, registration=False, ticket=None, delivery_unknown=False):
         number, code = 999, "electricity_error"
         wording = str(exc) if isinstance(exc, ec.ElectricityError) else "电费查询失败，请联系管理员。"
 
-    feedback = f"电费-{number}-{uuid4().hex[:16].upper()}"
+    feedback = feedback_id or _feedback_id(number)
     frame = sys._getframe(1)
     sites = []
     tb = exc.__traceback__

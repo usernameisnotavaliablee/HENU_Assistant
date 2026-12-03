@@ -718,9 +718,15 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                 return _finish_readings(retry_failed.attempts, on_meter_error)
     old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
     if cookies.get("cookie") and cookies != old_cookies and any("error" not in item for item in outcomes):
-        with file_transaction(path, timeout=_seconds_left(deadline, 30)):
-            if _load_context(path) == context:
-                _save_cookies(path, context, cookies)
+        try:
+            with file_transaction(path, timeout=_seconds_left(deadline, 30)):
+                if _load_context(path) == context:
+                    _save_cookies(path, context, cookies)
+        except (OSError, ElectricityInputError, ElectricityTimeout) as exc:
+            logging.getLogger(__name__).warning(
+                "feedback=电费-Cookie-%s cause=%s errno=%s reason=读表成功，未能保存更新的登录 Cookie",
+                uuid4().hex[:16].upper(), type(exc).__name__, getattr(exc, "errno", None),
+            )
     return outcomes
 
 

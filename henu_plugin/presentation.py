@@ -141,13 +141,16 @@ class Presentations:
             self.requests.popitem(last=False)
         return ref
 
-    def render(self, owner: tuple, query_id: int, params: dict, *, failed_images: set[str] | None = None) -> dict:
+    def render(self, owner: tuple, query_id: int, params: dict, *, failed_images: set[str] | None = None,
+               additional_choice: str | None = None) -> dict:
         if (not isinstance(params, dict) or set(params) - {'cards', 'note'}
                 or not isinstance(params.get('cards'), list) or len(params['cards']) > 4
                 or not isinstance(params.get('note', ''), str) or len(params.get('note', '')) > 1200
-                or not params['cards'] and not params.get('note', '').strip()):
+                or not params['cards'] and not params.get('note', '').strip() and not additional_choice):
             raise ValueError('invalid_presentation')
         selections, note = params['cards'], params.get('note', '').strip()
+        if additional_choice:
+            selections = [*selections, {'ref': additional_choice}]
         entry = self.requests.get((*owner, query_id))
         if selections and (entry is None or entry.expires <= time.monotonic()):
             raise ValueError('results_expired')

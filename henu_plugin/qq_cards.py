@@ -846,6 +846,22 @@ async def _deliver_presentation(ctx, plugin, owner):
     pages = plan['pages']
     previous_pages = cache(plugin).entries.get(owner) if plugin is not None else None
     store = presentations(plugin) if plugin is not None else None
+    arrangement = plan["arrangement"]
+    shown_choice = additional_choice = None
+    if store is not None:
+        shown_choice = next((selected["ref"] for selected in arrangement["cards"]
+                             if store.asset(owner, ctx.query_id, selected["ref"]).electricity_choices), None)
+        fallback = card.get("electricity_choice_ref") if isinstance(card, dict) and card.get("owner") == list(owner) else None
+        ref = shown_choice or fallback
+        if ref:
+            asset = store.asset(owner, ctx.query_id, ref)
+            note = arrangement.get("note", "").strip()
+            answer = str(getattr(ctx.event, "response_text", "") or "").strip()
+            cleaned_note = _without_copied_room_choices(note, asset)
+            if not shown_choice and (cleaned_note != note or _without_copied_room_choices(answer, asset) != answer):
+                shown_choice = additional_choice = ref
+            if shown_choice and cleaned_note != note:
+                arrangement = {**arrangement, "note": cleaned_note}
     guard = store.guard(owner, ctx.query_id) if store and plan.get('seat_selection') and owner[1] == 'person' else None
     if guard is not None and not store.is_latest(owner, ctx.query_id):
         await _finish_card(ctx, plugin, owner, text_card('查询条件已更新', '本轮旧座位结果已作废，请按新条件重新查询后选座。')[0])
@@ -860,8 +876,9 @@ async def _deliver_presentation(ctx, plugin, owner):
                 failed_images.add(ref)  # Unknown media delivery; never resend.
         else:
             failed_images.add(ref)
-    if failed_images and store:
-        plan = {**plan, **store.render(owner, ctx.query_id, plan['arrangement'], failed_images=failed_images)}
+    if store and (failed_images or additional_choice or arrangement is not plan["arrangement"]):
+        plan = {**plan, **store.render(owner, ctx.query_id, arrangement, failed_images=failed_images,
+                                     additional_choice=additional_choice)}
         pages = plan['pages']
     if len(pages) + len(plan.get('images', [])) + len(failed_images) > 5:
         await _finish_card(ctx, plugin, owner, text_card('结果较长', '这次结果太长，请分开查询课表和座位。')[0])
@@ -881,8 +898,7 @@ async def _deliver_presentation(ctx, plugin, owner):
                 set_card_reply(ctx.event, page)
                 cache(plugin).put(owner, [page])
                 return
-        for selected in plan["arrangement"]["cards"]:
-            _activate_room_choice(plugin, owner, ctx.query_id, selected["ref"])
+        _activate_room_choice(plugin, owner, ctx.query_id, shown_choice)
         # A newer request may publish a confirmation while the image is in
         # flight. Only clear the old paging entry this read actually saw.
         if pages or plan.get('more') or cache(plugin).entries.get(owner) is previous_pages:
@@ -911,7 +927,7 @@ async def present_card(ctx, *, plugin: Any = None):
             return
         answer = str(getattr(ctx.event, "response_text", "") or "").strip()
         ref = card.get("electricity_choice_ref")
-        if ref and plugin is not None:
+        if ref and plugin is not None and not card.get("authoritative"):
             from henu_plugin.presentation import presentations
             asset = presentations(plugin).asset(owner, ctx.query_id, ref)
             official = asset.card.pages()[0]
