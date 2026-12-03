@@ -1225,6 +1225,144 @@ def test_two_inline_aliases_only_show_one_shared_read_per_person(harness, monkey
     meter.assert_called_once()
 
 
+@pytest.fixture
+def meter_http_harness(harness, monkeypatch, tmp_path):
+    import httpx
+    from campus_core import electricity_client as ec
+    from campus_core.atomic_io import atomic_write_json
+
+    def install(respond, workers=2):
+        service, call = electricity_harness(harness, monkeypatch, tmp_path, ec.query_saved, workers=workers)
+        atomic_write_json(tmp_path / "operator.json", {
+            "cookie": "SESSION=fixture", "referer": ec.ORIGIN + "/CloudPayment/bill/selectPayProject.do",
+            "schoolcode": "school", "payProId": "project", "businesstype": "electricity",
+            "directory": [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+                           "rooms": [{"id": "air", "name": "638房间"},
+                                     {"id": "lamp", "name": "26638房间"}]}]})
+        monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(respond)))
+        return service, call
+
+    return install
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("same_person", [True, False])
+def test_single_and_double_queries_only_show_each_meter_once_per_person(
+    harness, meter_http_harness, workers, same_person,
+):
+    from threading import Event
+    import httpx
+
+    lamp_started, air_started, release = Event(), Event(), Event()
+    reads = []
+
+    def school(request):
+        meter = request.url.params["roomverify"]
+        reads.append(meter)
+        if meter == "lamp":
+            lamp_started.set()
+            assert release.wait(4)
+        else:
+            air_started.set()
+        return httpx.Response(200, json={
+            "returncode": "100", "quantity": {"air": "74", "lamp": "36"}[meter], "quantityunit": "度"})
+
+    service, call = meter_http_harness(school, workers=workers)
+    first_user, second_user = "甲", "甲" if same_person else "乙"
+
+    async def run():
+        lamp = asyncio.create_task(call(first_user, "electricity 东苑26 638照明"))
+        assert await asyncio.to_thread(lamp_started.wait, 1)
+        both = asyncio.create_task(call(second_user, "electricity 东苑26638"))
+        try:
+            if workers == 1:
+                assert (await asyncio.wait_for(asyncio.shield(both), 1))["queued"]
+            else:
+                assert await asyncio.to_thread(air_started.wait, 1)
+        finally:
+            release.set()
+        first, second = await asyncio.gather(lamp, both)
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+        messages = [(first_user, first["reply_text"]), (second_user, second["reply_text"])]
+        messages.extend((sent.args[2], sent.args[3].root[0].text) for sent in harness.plugin.send_message.await_args_list)
+        assert sorted(user for user, text in messages if "照明：剩余 36 度" in text) == sorted({first_user, second_user})
+        assert [user for user, text in messages if "空调：剩余 74 度" in text] == [second_user]
+        assert all("_meter_read_lines" not in result for result in (first, second))
+
+    asyncio.run(run())
+    assert sorted(reads) == ["air", "lamp"]
+
+
+def test_expired_query_keeps_finished_meter_and_occupies_slot_until_worker_exits(
+    meter_http_harness, monkeypatch,
+):
+    from threading import Event
+    import httpx
+    from henu_plugin import service as service_module
+
+    reading_lamp, release = Event(), Event()
+    monkeypatch.setattr(service_module, "_ELECTRICITY_QUERY_SECONDS", 0.2)
+    reads = []
+
+    def school(request):
+        meter = request.url.params["roomverify"]
+        reads.append(meter)
+        if meter == "air":
+            return httpx.Response(200, json={"returncode": "100", "quantity": "74", "quantityunit": "度"})
+        reading_lamp.set()
+        assert release.wait(4)
+        raise httpx.ReadTimeout("fixture", request=request)
+
+    service, call = meter_http_harness(school, workers=1)
+
+    async def run():
+        both = asyncio.create_task(call("甲", "electricity 东苑26 638"))
+        try:
+            assert await asyncio.to_thread(reading_lamp.wait, 1)
+            result = await asyncio.wait_for(both, 1)
+            assert result["success"] and "空调：剩余 74 度" in result["reply_text"]
+            assert "照明：" in result["reply_text"] and "超时" in result["reply_text"]
+            assert len(service.electricity_queue.running) == 1
+        finally:
+            release.set()
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+        assert not service.electricity_queue.running
+
+    asyncio.run(run())
+    assert reads == ["air", "lamp"]
+
+
+def test_new_double_reply_and_legacy_single_reply_share_read_receipts(harness, monkeypatch, tmp_path):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+
+    school = Mock()
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    journal, scope = PendingReplies(path), saved_scope(path)
+    target = ("bot", "甲")
+    single = journal.add(scope, parse_meter_text("东苑26 638照明"), target)
+    both = journal.add(scope, parse_meter_text("东苑26 638"), target)
+    journal.remember(single, {"success": True, "reply_text": "照明：剩余 36 度", "_meter_reads": ["old-lamp"]})
+    journal.remember(both, {"success": True, "reply_text": "638室\n空调：剩余 74 度\n照明：剩余 36 度",
+                            "_meter_reads": ["old-lamp", "new-air"],
+                            "_meter_read_lines": {"old-lamp": 2, "new-air": 1}})
+
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    text = "\n".join(sent.args[3].root[0].text for sent in harness.plugin.send_message.await_args_list)
+    assert text.count("照明：剩余 36 度") == 1
+    assert text.count("空调：剩余 74 度") == 1
+    assert not journal.pending()
+    school.assert_not_called()
+
+
 @pytest.mark.parametrize("completed", [False, True])
 def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_path, completed):
     from threading import Barrier

@@ -64,9 +64,9 @@ class ElectricityQueue:
             text = f"已排队，前面还有 {ahead} 笔查询。查到后我会发给你。"
         return {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
 
-    async def submit(self, plugin, key, requests, query, timeout, *, recovered=False):
+    async def submit(self, plugin, key, requests, query, timeout, on_timeout, *, recovered=False):
         try:
-            admission = self.start(plugin, self._admit(plugin, key, requests, query, timeout, recovered))
+            admission = self.start(plugin, self._admit(plugin, key, requests, query, timeout, on_timeout, recovered))
         except Exception as exc:
             return failure(exc, registration=True)
         try:
@@ -79,9 +79,9 @@ class ElectricityQueue:
                 self.start(plugin, self._recover_cancelled(admission, *requests[0]))
             raise
 
-    async def _admit(self, plugin, key, requests, query, timeout, recovered):
+    async def _admit(self, plugin, key, requests, query, timeout, on_timeout, recovered):
         async with self.admissions:
-            return await self._register(plugin, key, requests, query, timeout, recovered)
+            return await self._register(plugin, key, requests, query, timeout, on_timeout, recovered)
 
     async def _defer_recipients(self, job, requests):
         for target, ticket, defer in requests:
@@ -93,7 +93,7 @@ class ElectricityQueue:
                     # Both turns get a receipt and the durable ticket sends the reading.
                     job.result.set_result(self._receipt(job))
 
-    async def _register(self, plugin, key, requests, query, timeout, recovered):
+    async def _register(self, plugin, key, requests, query, timeout, on_timeout, recovered):
         job = self.jobs.get(key)
         if job is not None:
             try:
@@ -111,7 +111,7 @@ class ElectricityQueue:
         inline = not recovered and len(self.running) < self.workers and not self.waiting
         job = Job(key, asyncio.Event(), loop.create_future())
         try:
-            task = self.start(plugin, self._run(job, query, timeout))
+            task = self.start(plugin, self._run(job, query, timeout, on_timeout))
             try:
                 if inline:
                     job.recipients[target, ticket] = None
@@ -146,7 +146,7 @@ class ElectricityQueue:
                 return
         await deliver.send(job.result.result())
 
-    async def _run(self, job, query, timeout):
+    async def _run(self, job, query, timeout, on_timeout):
         await job.start.wait()
         future = None
         try:
@@ -157,6 +157,8 @@ class ElectricityQueue:
             future = asyncio.get_running_loop().run_in_executor(
                 self.pool, partial(query, deadline=deadline, reader=job.reader, tickets=tickets, inline=inline))
             result = await asyncio.wait_for(asyncio.shield(future), timeout)
+        except TimeoutError as exc:
+            result = on_timeout(exc)
         except Exception as exc:
             result = failure(exc)
         async with self.admissions:

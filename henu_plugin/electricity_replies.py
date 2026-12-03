@@ -24,7 +24,11 @@ def journal_busy(exc):
 
 def read_receipt(scope, target, result):
     reads = result.get("_meter_reads")
-    return hashlib.sha256(repr((scope, target, sorted(reads))).encode()).hexdigest() if reads else None
+    return _read_receipt(scope, target, reads) if reads else None
+
+
+def _read_receipt(scope, target, reads):
+    return hashlib.sha256(repr((scope, target, sorted(reads))).encode()).hexdigest()
 
 
 def qq_send_rejected(exc):
@@ -78,6 +82,14 @@ def _decode_pending(scope, address, bot, sender, result):
             or any(not isinstance(choice, dict) or not isinstance(choice.get("command_text"), str)
                    for choice in choices)):
         raise ValueError("invalid reply result")
+    read_lines = result.get("_meter_read_lines")
+    if read_lines is not None and (
+        not isinstance(read_lines, dict) or read_lines.keys() != set(reads)
+        or not isinstance(result.get("reply_text"), str)
+        or any(type(index) is not int or not 0 < index < len(message.splitlines()) for index in read_lines.values())
+        or len(set(read_lines.values())) != len(read_lines)
+    ):
+        raise ValueError("invalid meter reading lines")
     return scope, address, (bot, sender), result
 
 
@@ -113,6 +125,9 @@ class PendingReplies:
                 db.execute("""CREATE TABLE IF NOT EXISTS reply_receipts (
                     ticket INTEGER PRIMARY KEY, receipt TEXT NOT NULL)""")
                 db.execute("CREATE INDEX IF NOT EXISTS reply_receipts_by_receipt ON reply_receipts(receipt)")
+                db.execute("""CREATE TABLE IF NOT EXISTS reply_meter_claims (
+                    meter_receipt TEXT PRIMARY KEY, reply_receipt TEXT NOT NULL)""")
+                db.execute("CREATE INDEX IF NOT EXISTS reply_meter_claims_by_reply ON reply_meter_claims(reply_receipt)")
                 db.execute("""CREATE TABLE IF NOT EXISTS reply_read_leases (
                     ticket INTEGER PRIMARY KEY, reader TEXT NOT NULL, expires INTEGER NOT NULL)""")
                 if not self._read_leases_have_reader(db):
@@ -161,48 +176,88 @@ class PendingReplies:
         with self.connect() as db:
             db.execute("DELETE FROM reply_read_leases WHERE ticket=? AND reader=?", (ticket, reader))
 
-    def claim_inline(self, receipt):
+    def claim_inline(self, scope, target, receipt, result):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._prune_finished(db)
-            if self._has_delivery(db, receipt):
-                return False
-            return bool(db.execute(
-                "INSERT OR IGNORE INTO reply_claims VALUES (?, 'inline', NULL, unixepoch())", (receipt,)
-            ).rowcount)
+            if self._claim_state(db, receipt) or self._has_delivery(db, receipt):
+                return None
+            visible = self._claim_meter_lines(db, scope, target, receipt, result)
+            if visible is not None:
+                db.execute("INSERT INTO reply_claims VALUES (?, 'inline', NULL, unixepoch())", (receipt,))
+            return visible
 
     def claim_reply(self, ticket, receipt, result, reader=None, feedback=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM replies WHERE id=?", (ticket,)).fetchone():
-                return False
+            route = db.execute("SELECT scope, bot, sender FROM replies WHERE id=?", (ticket,)).fetchone()
+            if route is None:
+                return None
             lease = db.execute("SELECT reader FROM reply_read_leases WHERE ticket=?", (ticket,)).fetchone()
             if lease and lease[0] != reader:
-                return False
+                return None
             previous = db.execute("SELECT receipt FROM reply_receipts WHERE ticket=?", (ticket,)).fetchone()
             if previous and previous[0] != receipt:
-                return False
+                return None
             db.execute("INSERT OR IGNORE INTO reply_receipts VALUES (?,?)", (ticket, receipt))
             db.execute("UPDATE replies SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), ticket))
             db.execute("DELETE FROM reply_read_leases WHERE ticket=?", (ticket,))
-            state = db.execute("SELECT state FROM reply_claims WHERE receipt=?", (receipt,)).fetchone()
-            if self._has_delivery(db, receipt) or state == ("inline",):
+            state = self._claim_state(db, receipt)
+            if self._has_delivery(db, receipt) or state == "inline":
                 self._clear_tickets(db, receipt)
-                return False
+                return None
+            if state:
+                return None
+            scope, bot, sender = route
+            visible = self._claim_meter_lines(db, scope, (bot, sender), receipt, result)
+            if visible is None:
+                self._clear_tickets(db, receipt)
+                return None
             # Persist uncertainty before entering the transport. A terminated
             # process may have handed the message to QQ without seeing its ACK.
-            return bool(db.execute(
-                "INSERT OR IGNORE INTO reply_claims VALUES (?, 'uncertain', ?, unixepoch())",
+            db.execute(
+                "INSERT INTO reply_claims VALUES (?, 'uncertain', ?, unixepoch())",
                 (receipt, feedback or reply_feedback_id()),
-            ).rowcount)
+            )
+            return visible
+
+    def _claim_meter_lines(self, db, scope, target, receipt, result):
+        reads = result.get("_meter_reads")
+        if not reads:
+            return result
+        available = {}
+        for read in reads:
+            key = _read_receipt(scope, target, [read])
+            if self._has_delivery(db, key) or self._claim_state(db, key):
+                continue
+            if not db.execute("SELECT 1 FROM reply_meter_claims WHERE meter_receipt=?", (key,)).fetchone():
+                available[read] = key
+        read_lines = result.get("_meter_read_lines")
+        if read_lines is None:
+            # Old tickets carry IDs for the entire reply. They can be deduplicated
+            # as a whole, but they do not identify individual message lines.
+            visible = result if available else None
+        else:
+            lines = result["reply_text"].splitlines()
+            omitted = {index for read, index in read_lines.items() if read not in available}
+            shown = [line for index, line in enumerate(lines) if index not in omitted]
+            visible = None if len(shown) <= 1 and not available else {
+                **result, "success": bool(available), "reply_text": "\n".join(shown),
+            }
+        db.executemany("INSERT INTO reply_meter_claims VALUES (?,?)", ((key, receipt) for key in available.values()))
+        return visible
 
     def release_unsent(self, receipt):
         with self.connect() as db:
             db.execute("DELETE FROM reply_claims WHERE receipt=? AND state IN ('sending','uncertain')", (receipt,))
+            db.execute("DELETE FROM reply_meter_claims WHERE reply_receipt=?", (receipt,))
 
     def finish(self, receipt):
         with self.connect() as db:
             db.execute("INSERT OR IGNORE INTO delivered VALUES (?,unixepoch())", (receipt,))
+            db.execute("""INSERT OR IGNORE INTO delivered SELECT meter_receipt, unixepoch()
+                FROM reply_meter_claims WHERE reply_receipt=?""", (receipt,))
+            db.execute("DELETE FROM reply_meter_claims WHERE reply_receipt=?", (receipt,))
             self._clear_tickets(db, receipt)
             db.execute("DELETE FROM reply_claims WHERE receipt=?", (receipt,))
             self._prune_finished(db)
@@ -212,6 +267,11 @@ class PendingReplies:
         return db.execute("SELECT 1 FROM delivered WHERE receipt=?", (receipt,)).fetchone() is not None
 
     @staticmethod
+    def _claim_state(db, receipt):
+        row = db.execute("SELECT state FROM reply_claims WHERE receipt=?", (receipt,)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
     def _clear_tickets(db, receipt):
         db.execute("DELETE FROM replies WHERE id IN (SELECT ticket FROM reply_receipts WHERE receipt=?)", (receipt,))
         db.execute("DELETE FROM reply_receipts WHERE receipt=?", (receipt,))
@@ -219,6 +279,8 @@ class PendingReplies:
     @staticmethod
     def _prune_finished(db):
         db.execute("DELETE FROM delivered WHERE finished < unixepoch()-86400")
+        db.execute("""DELETE FROM reply_meter_claims WHERE reply_receipt IN (
+            SELECT receipt FROM reply_claims WHERE state='inline' AND created < unixepoch()-86400)""")
         db.execute("DELETE FROM reply_claims WHERE state='inline' AND created < unixepoch()-86400")
 
     def pending(self):

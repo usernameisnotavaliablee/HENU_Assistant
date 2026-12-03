@@ -9,8 +9,7 @@ import re
 import shlex
 import threading
 import time
-from functools import partial
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -59,6 +58,41 @@ from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QuizError, RainQuiz
 _RUNTIME_STATE_LOCK = threading.RLock()
 _CURRENT_IDENTITY: threading.local = threading.local()
 _ELECTRICITY_QUERY_SECONDS = 20.0
+
+
+@dataclass(frozen=True)
+class _TrackedElectricityReading(electricity_client.Reading):
+    _read_id: str
+
+
+def _format_electricity_outcomes(outcomes, legacy_reads=()):
+    first = outcomes[0]
+    floor = _text(first.get("floor"))
+    if floor.lstrip("+-").isdigit():
+        floor = f"{floor}层"
+    location = (first["campus"], first["building"], floor, f"{first['room']}室")
+    lines = [" ".join(" ".join(part.splitlines()) for part in location if part)]
+    legacy = iter(legacy_reads)
+    read_lines = {}
+    for item in outcomes:
+        kind = {"aircon": "空调", "lighting": "照明"}.get(item["meter"])
+        if "error" in item:
+            lines.extend((f"{kind}：{item['error']}" if kind else item["error"]).splitlines())
+            continue
+        read_id = item.get("_read_id") or next(legacy, None)
+        if read_id:
+            read_lines[read_id] = len(lines)
+        unit = " ".join((item["unit"] or "").splitlines())
+        reading = f"剩余 {item['quantity']} {unit}".rstrip()
+        lines.append(f"{kind}：{reading}" if kind else f"{reading}（表型待确认）")
+    result = {"success": any("error" not in item for item in outcomes), "reply_text": "\n".join(lines)}
+    if read_lines:
+        result.update(_meter_reads=list(read_lines), _meter_read_lines=read_lines)
+    return result
+
+
+def _electricity_meter_error(exc):
+    return electricity_failure(exc)["reply_text"]
 
 
 @dataclass(frozen=True)
@@ -1052,14 +1086,14 @@ class HenuPluginService:
         result = await self._submit_electricity(plugin, path, scope, address, target, key=key)
         result = result.copy()
         receipt = read_receipt(scope, target, result)
-        result.pop("_meter_reads", None)
         if receipt:
             try:
-                claimed = await retry_journal(PendingReplies(path).claim_inline, receipt)
+                visible = await retry_journal(PendingReplies(path).claim_inline, scope, target, receipt, result)
             except Exception as exc:
                 return electricity_failure(exc)
-            if not claimed:
-                result = {"success": False, "msg": "这次读表结果已在本私聊处理。"}
+            result = visible if visible is not None else {"success": False, "msg": "这次读表结果已在本私聊处理。"}
+        result.pop("_meter_reads", None)
+        result.pop("_meter_read_lines", None)
         if result.get("candidates"):
             result["_electricity_choice_key"] = choice_key
         return self._cli_result(spec, result, redact_cli_command(spec.raw))
@@ -1089,6 +1123,7 @@ class HenuPluginService:
             return recipient, ticket, defer
 
         admitted = time.monotonic()
+        progress = electricity_client.MeterProgress()
 
         def query(*, deadline, reader, tickets, inline):
             claims = {}
@@ -1102,25 +1137,29 @@ class HenuPluginService:
             result = {}
             if inline or any(claims.values()):
                 result = self._electricity_query({}, deadline=deadline, address=address, path=path,
-                                                 scope=scope, admitted=admitted)
+                                                 scope=scope, admitted=admitted, progress=progress)
             result["_unclaimed_tickets"] = {number: claimed is False for number, claimed in claims.items() if not claimed}
             return result
 
+        def on_timeout(exc):
+            outcomes = progress.partial_after_timeout(_electricity_meter_error)
+            return _format_electricity_outcomes(outcomes) if outcomes else electricity_failure(exc)
+
         return await self.electricity_queue.submit(
             plugin, (path, scope, key or address), [request(*item) for item in recovered or ((target, None),)],
-            query, _ELECTRICITY_QUERY_SECONDS, recovered=bool(recovered))
+            query, _ELECTRICITY_QUERY_SECONDS, on_timeout, recovered=bool(recovered))
 
     async def _deliver_electricity(self, plugin, path, scope, target, ticket, result, *, reader=None):
         from henu_plugin.qq_cards import card_chain
 
         replies = PendingReplies(path)
-        message = card_chain(result.get("reply_text") or result["msg"])
         receipt = read_receipt(scope, target, result) or f"ticket:{ticket}"
         feedback = reply_feedback_id()
 
         try:
             delay = 1
-            while await retry_journal(replies.claim_reply, ticket, receipt, result, reader, feedback):
+            while visible := await retry_journal(replies.claim_reply, ticket, receipt, result, reader, feedback):
+                message = card_chain(visible.get("reply_text") or visible["msg"])
                 try:
                     await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
                 except Exception as exc:
@@ -1176,18 +1215,30 @@ class HenuPluginService:
         for (scope, address), recipients in unread.items():
             await self._submit_electricity(plugin, path, scope, address, recovered=recipients)
 
-    def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, admitted=None):
+    def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, admitted=None,
+                           progress=None):
         try:
             path = path or _electricity_context_path()
             if path is None:
                 raise electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。")
-            read_receipts = []
+            legacy_reads = []
             kwargs = {"expected_scope": scope} if scope is not None else {}
+            if progress is not None:
+                kwargs["progress"] = progress
             if admitted is not None:
-                kwargs["read_meter"] = partial(self.electricity_meter_reads.read, (path, scope), admitted, deadline, record=read_receipts)
+                def read_meter(meter, operation):
+                    receipts = []
+                    reading = self.electricity_meter_reads.read(
+                        (path, scope), admitted, deadline, meter, operation, record=receipts)
+                    if isinstance(reading, electricity_client.Reading):
+                        return _TrackedElectricityReading(**asdict(reading), _read_id=receipts[0])
+                    legacy_reads.extend(receipts)
+                    return reading
+
+                kwargs["read_meter"] = read_meter
             outcomes = electricity_client.query_saved(
                 path, address or _text(params.get("text")), deadline=deadline, **kwargs,
-                on_meter_error=lambda exc: electricity_failure(exc)["reply_text"])
+                on_meter_error=_electricity_meter_error)
         except electricity_client.ElectricityLookupError as exc:
             lines = [str(exc)]
             lines.extend(f"{i}. 电费 {item.command_text}" for i, item in enumerate(exc.candidates, 1))
@@ -1201,25 +1252,7 @@ class HenuPluginService:
             }
         except (electricity_client.ElectricityError, OSError) as exc:
             return electricity_failure(exc)
-        first = outcomes[0]
-        floor = _text(first.get("floor"))
-        if floor.lstrip("+-").isdigit():
-            floor = f"{floor}层"
-        location = (first["campus"], first["building"], floor, f"{first['room']}室")
-        lines = [" ".join(part for part in location if part)]
-        for item in outcomes:
-            if item["meter"] == "unknown":
-                reading = f"剩余 {item['quantity']} {item['unit'] or ''}".rstrip()
-                lines.append(f"{reading}（表型待确认）")
-                continue
-            kind = "空调" if item["meter"] == "aircon" else "照明"
-            lines.append(f"{kind}：{item['error']}" if "error" in item
-                         else f"{kind}：剩余 {item['quantity']} {item['unit'] or ''}".rstrip())
-        success = any("error" not in item for item in outcomes)
-        result = {"success": success, "reply_text": "\n".join(lines)}
-        if read_receipts and success:
-            result["_meter_reads"] = read_receipts
-        return result
+        return _format_electricity_outcomes(outcomes, legacy_reads)
 
     def _yuketang_config_path(self) -> Path:
         paths = get_current_user_paths()
