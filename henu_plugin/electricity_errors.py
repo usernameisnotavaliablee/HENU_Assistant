@@ -25,8 +25,10 @@ def _source_version(filename):
         return "unknown"
 
 
-def failure(exc, *, registration=False, ticket=None):
-    if ticket is not None:
+def failure(exc, *, registration=False, ticket=None, delivery_unknown=False):
+    if delivery_unknown:
+        number, code, wording = 303, "electricity_reply_unknown", "QQ 回信送达待确认，已保留票据。"
+    elif ticket is not None:
         number, code, wording = 302, "electricity_reply_record", "电费回信记录损坏，已留存待管理员处理。"
     elif registration:
         number, code, wording = 101, "electricity_busy", "这次没能排进队列，请联系管理员。"

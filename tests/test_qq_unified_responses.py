@@ -822,7 +822,7 @@ def test_restart_sends_saved_result_and_resumes_waiting_room(harness, monkeypatc
         nonlocal failed
         if user == "甲" and not failed:
             failed = True
-            raise ConnectionError("QQ disconnected")
+            raise ConnectionRefusedError("QQ did not accept connection")
         sent[bot, kind, user] = chain.root[0].text
     harness.plugin.send_message.side_effect = deliver
 
@@ -955,7 +955,7 @@ def test_recovery_waits_for_journal_and_candidates_wait_for_qq(harness, monkeypa
         async def send(*args):
             if not first_send.is_set():
                 first_send.set()
-                raise ConnectionError("fixture")
+                raise ConnectionRefusedError("QQ did not accept connection")
         harness.plugin.send_message.side_effect = send
         key = (target, path, scope)
         service.electricity_choices.set(key, previous)
@@ -1149,3 +1149,108 @@ def test_permanent_journal_failure_does_not_schedule_recovery_loop(harness, monk
 
     asyncio.run(run())
     harness.plugin.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("same_person", [False, True])
+def test_two_inline_aliases_only_show_one_shared_read_per_person(harness, monkeypatch, tmp_path, same_person):
+    from threading import Barrier
+
+    admitted, meter = Barrier(2), Mock(return_value=12)
+
+    def school(path, address, read_meter, **kwargs):
+        admitted.wait(2)
+        assert read_meter("official-lamp", meter) == 12
+        return reading("638")
+
+    _, call = electricity_harness(harness, monkeypatch, tmp_path, school, workers=2)
+
+    async def run():
+        users = ["甲", "甲" if same_person else "乙"]
+        results = await asyncio.gather(
+            call(users[0], "electricity 东苑26 638照明"),
+            call(users[1], "electricity 东苑26638照明"),
+        )
+        delivered = []
+        for index, (user, result) in enumerate(zip(users, results), 1):
+            ctx = harness.context(index, sender=user)
+            ctx.event.response_text = result["reply_text"]
+            await harness.listener.present(ctx)
+            if "剩余 12 度" in ctx.event.reply[0]["text"]:
+                delivered.append(user)
+        assert delivered == (["甲"] if same_person else users)
+
+    asyncio.run(run())
+    meter.assert_called_once()
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_path, completed):
+    from threading import Barrier
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+    from henu_plugin.hardened_service import HardenedHenuPluginService
+
+    school = Mock(return_value=reading("101"))
+    first, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    second = HardenedHenuPluginService(tmp_path)
+    path = tmp_path / "operator.json"
+    journal = PendingReplies(path)
+    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+    if completed:
+        journal.remember(ticket, {"success": True, "reply_text": "12 度", "_meter_reads": ["old-read-id"]})
+    else:
+        assert journal.claim_read(ticket, seconds=-1)
+    original = PendingReplies.pending
+    both_started = Barrier(2)
+
+    def pending(self):
+        rows = original(self)
+        both_started.wait(2)
+        return rows
+
+    monkeypatch.setattr(PendingReplies, "pending", pending)
+
+    async def run():
+        await asyncio.gather(first.recover_electricity(harness.plugin), second.recover_electricity(harness.plugin))
+        while tasks := first.electricity_queue.tasks | second.electricity_queue.tasks:
+            await asyncio.gather(*tasks)
+
+    asyncio.run(run())
+    harness.plugin.send_message.assert_awaited_once()
+    assert school.call_count == (not completed)
+    assert not original(journal)
+
+
+def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatch, tmp_path, caplog):
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+    from henu_plugin.hardened_service import HardenedHenuPluginService
+
+    school = Mock()
+    first, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    journal = PendingReplies(path)
+    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+    journal.remember(ticket, {"success": True, "reply_text": "12 度", "_meter_reads": ["old-read-id"]})
+    accepted = []
+
+    async def send(*args):
+        accepted.append(args[2])
+        raise ConnectionResetError("synthetic failure after acceptance")
+
+    harness.plugin.send_message.side_effect = send
+
+    async def run():
+        for service in (first, HardenedHenuPluginService(tmp_path)):
+            await service.recover_electricity(harness.plugin)
+            while service.electricity_queue.tasks:
+                await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    assert accepted == ["甲"]
+    with journal.connect() as db:
+        (state, feedback), = db.execute("SELECT state, feedback FROM reply_claims").fetchall()
+        assert db.execute("SELECT id FROM replies").fetchall() == [(ticket,)]
+        assert db.execute("SELECT receipt FROM delivered").fetchall() == []
+    assert state == "uncertain" and feedback in caplog.text and "QQ 回信送达待确认" in caplog.text
+    school.assert_not_called()

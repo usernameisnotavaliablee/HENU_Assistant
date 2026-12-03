@@ -12,7 +12,6 @@ import time
 from functools import partial
 from dataclasses import dataclass
 from pathlib import Path
-from weakref import WeakValueDictionary
 from typing import Any, Callable
 
 from langbot_plugin.api.entities.builtin.provider import session as provider_session
@@ -23,7 +22,7 @@ from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure
 from henu_plugin.electricity_queue import ElectricityQueue, MeterReads
-from henu_plugin.electricity_replies import PendingReplies, journal_busy, retry_journal
+from henu_plugin.electricity_replies import PendingReplies, journal_busy, qq_send_rejected, read_receipt, retry_journal
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
     LIBRARY_QUERY_CACHE,
@@ -182,7 +181,6 @@ class HenuPluginService:
         self.base_dir = base_dir
         self.electricity_queue = ElectricityQueue()
         self.electricity_meter_reads = MeterReads()
-        self.electricity_delivery_locks = WeakValueDictionary()
         self.electricity_choices = TTLCache(default_ttl=600)
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
@@ -1053,7 +1051,15 @@ class HenuPluginService:
 
         result = await self._submit_electricity(plugin, path, scope, address, target, key=key)
         result = result.copy()
+        receipt = read_receipt(scope, target, result)
         result.pop("_meter_reads", None)
+        if receipt:
+            try:
+                claimed = await retry_journal(PendingReplies(path).claim_inline, receipt)
+            except Exception as exc:
+                return electricity_failure(exc)
+            if not claimed:
+                result = {"success": False, "msg": "这次读表结果已在本私聊处理。"}
         if result.get("candidates"):
             result["_electricity_choice_key"] = choice_key
         return self._cli_result(spec, result, redact_cli_command(spec.raw))
@@ -1063,40 +1069,63 @@ class HenuPluginService:
 
         async def defer():
             number = ticket if ticket is not None else await asyncio.to_thread(replies.add, scope, address, target)
-            return partial(self._deliver_electricity, plugin, path, scope, target, number)
+            if ticket is None:
+                return partial(self._deliver_electricity, plugin, path, scope, target, number)
+            return partial(self._deliver_recovered_electricity, plugin, path, scope, address, target, number)
 
-        query = partial(self._electricity_query, {}, address=address, path=path, scope=scope, admitted=time.monotonic())
+        admitted = time.monotonic()
+
+        def query(*, deadline):
+            if ticket is not None:
+                try:
+                    claimed = replies.claim_read(ticket)
+                except Exception as exc:
+                    if not journal_busy(exc):
+                        raise
+                    claimed = False
+                if not claimed:
+                    return {"_retry_recovery": claimed is False}
+            return self._electricity_query({}, deadline=deadline, address=address, path=path,
+                                           scope=scope, admitted=admitted)
+
+        job_key = (path, scope, key or address) if ticket is None else (path, scope, ticket)
         return await self.electricity_queue.submit(
-            plugin, (path, scope, key or address), target, query, defer, _ELECTRICITY_QUERY_SECONDS,
+            plugin, job_key, target, query, defer, _ELECTRICITY_QUERY_SECONDS,
             recovered=ticket is not None)
+
+    async def _deliver_recovered_electricity(self, plugin, path, scope, address, target, ticket, result):
+        if "_retry_recovery" not in result:
+            await self._deliver_electricity(plugin, path, scope, target, ticket, result)
+        elif result["_retry_recovery"]:
+            await asyncio.sleep(1)
+            await self._submit_electricity(plugin, path, scope, address, target, ticket=ticket)
 
     async def _deliver_electricity(self, plugin, path, scope, target, ticket, result):
         from henu_plugin.qq_cards import card_chain
 
         replies = PendingReplies(path)
         message = card_chain(result.get("reply_text") or result["msg"])
-        reads = result.get("_meter_reads")
-        receipt = hashlib.sha256(repr((scope, target, sorted(reads))).encode()).hexdigest() if reads else None
-        lock = self.electricity_delivery_locks.setdefault((path, receipt or ticket), asyncio.Lock())
-
-        async def send():
-            delay = 1
-            while True:
-                try:
-                    return await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
-                except Exception as exc:
-                    electricity_failure(exc)
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 60)
+        receipt = read_receipt(scope, target, result) or f"ticket:{ticket}"
 
         try:
-            await retry_journal(replies.remember, ticket, result)
-            async with lock:
-                if not receipt or not await retry_journal(replies.already_delivered, receipt):
-                    await send()
+            delay = 1
+            while await retry_journal(replies.claim_reply, ticket, receipt, result):
+                try:
+                    await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
+                except Exception as exc:
+                    if not qq_send_rejected(exc):
+                        report = electricity_failure(exc, ticket=ticket, delivery_unknown=True)
+                        await retry_journal(replies.mark_uncertain, receipt, report["feedback_id"])
+                        return
+                    electricity_failure(exc)
+                    await retry_journal(replies.release_unsent, receipt)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 60)
+                else:
+                    await retry_journal(replies.finish, receipt)
                     if result.get("candidates"):
                         self.electricity_choices.set((target, path, scope), result["candidates"])
-                await retry_journal(replies.remove, ticket, receipt)
+                    return
         except Exception as exc:
             electricity_failure(exc)
 
@@ -1175,7 +1204,7 @@ class HenuPluginService:
                          else f"{kind}：剩余 {item['quantity']} {item['unit'] or ''}".rstrip())
         success = any("error" not in item for item in outcomes)
         result = {"success": success, "reply_text": "\n".join(lines)}
-        if read_receipts and len(read_receipts) == len(outcomes):
+        if read_receipts and success:
             result["_meter_reads"] = read_receipts
         return result
 
