@@ -1247,13 +1247,87 @@ def meter_http_harness(harness, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("workers", [1, 2])
 @pytest.mark.parametrize("same_person", [True, False])
-def test_single_and_double_queries_only_show_each_meter_once_per_person(
-    harness, meter_http_harness, workers, same_person,
+@pytest.mark.parametrize("double_first", [False, True])
+@pytest.mark.parametrize("air_fails", [False, True])
+def test_single_and_double_queries_get_full_replies_for_their_questions(
+    harness, meter_http_harness, monkeypatch, workers, same_person, double_first, air_fails,
 ):
     from threading import Event
     import httpx
+    from campus_core import electricity_client as ec
 
-    lamp_started, air_started, release = Event(), Event(), Event()
+    lamp_started, second_started, release_lamp, release_second = Event(), Event(), Event(), Event()
+    reads = []
+
+    def school(request):
+        meter = request.url.params["roomverify"]
+        reads.append(meter)
+        if meter == "lamp":
+            lamp_started.set()
+            assert release_lamp.wait(4)
+        elif air_fails:
+            return httpx.Response(503)
+        return httpx.Response(200, json={
+            "returncode": "100", "quantity": {"air": "74", "lamp": "36"}[meter], "quantityunit": "度"})
+
+    service, call = meter_http_harness(school, workers=workers)
+    lamp_user, both_user = "甲", "甲" if same_person else "乙"
+    single = (lamp_user, "electricity 东苑26 638照明")
+    double = (both_user, "electricity 东苑26638")
+    first, second = (double, single) if double_first else (single, double)
+    query_saved = ec.query_saved
+
+    def query(path, address, **kwargs):
+        last = (address.meter == "lighting") == double_first
+        if last:
+            second_started.set()
+        result = query_saved(path, address, **kwargs)
+        if last:
+            assert release_second.wait(4)
+        return result
+
+    monkeypatch.setattr(ec, "query_saved", query)
+
+    async def run():
+        initial = asyncio.create_task(call(*first))
+        try:
+            assert await asyncio.to_thread(lamp_started.wait, 1)
+            followup = asyncio.create_task(call(*second))
+            if workers == 1:
+                assert (await asyncio.wait_for(asyncio.shield(followup), 1))["queued"]
+            else:
+                assert await asyncio.to_thread(second_started.wait, 1)
+            release_lamp.set()
+            initial_result = await asyncio.wait_for(initial, 2)
+        finally:
+            release_lamp.set()
+            release_second.set()
+        followup_result = await followup
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+        immediate = [(first[0], initial_result["reply_text"]), (second[0], followup_result["reply_text"])]
+        sent = [(call.args[2], call.args[3].root[0].text) for call in harness.plugin.send_message.await_args_list]
+        assert len(sent) == (workers == 1)
+        if workers == 1:
+            assert followup_result["queued"]
+        answers = [immediate[0], sent[0] if sent else immediate[1]]
+        single_answer, double_answer = reversed(answers) if double_first else answers
+        assert single_answer[0] == lamp_user and "照明：剩余 36 度" in single_answer[1]
+        assert "空调：" not in single_answer[1]
+        assert double_answer[0] == both_user and "照明：剩余 36 度" in double_answer[1]
+        air_answer = next(line for line in double_answer[1].splitlines() if line.startswith("空调："))
+        assert ("HTTP 503" if air_fails else "剩余 74 度") in air_answer
+
+    asyncio.run(run())
+    assert sorted(reads) == ["air", "lamp"]
+
+
+def test_double_alias_in_the_same_round_and_a_later_equal_reading(meter_http_harness, monkeypatch):
+    from threading import Event
+    import httpx
+    from campus_core import electricity_client as ec
+
+    lamp_started, repeated_air, release = Event(), Event(), Event()
     reads = []
 
     def school(request):
@@ -1262,36 +1336,34 @@ def test_single_and_double_queries_only_show_each_meter_once_per_person(
         if meter == "lamp":
             lamp_started.set()
             assert release.wait(4)
-        else:
-            air_started.set()
+        elif reads.count("air") == 2:
+            repeated_air.set()
         return httpx.Response(200, json={
             "returncode": "100", "quantity": {"air": "74", "lamp": "36"}[meter], "quantityunit": "度"})
 
-    service, call = meter_http_harness(school, workers=workers)
-    first_user, second_user = "甲", "甲" if same_person else "乙"
+    service, call = meter_http_harness(school)
+    # Without a local directory, the two spellings start separate jobs before
+    # the school directory resolves them to the same room and meter set.
+    monkeypatch.setattr(ec, "meter_job_key", lambda context, address: address)
 
     async def run():
-        lamp = asyncio.create_task(call(first_user, "electricity 东苑26 638照明"))
-        assert await asyncio.to_thread(lamp_started.wait, 1)
-        both = asyncio.create_task(call(second_user, "electricity 东苑26638"))
+        first = asyncio.create_task(call("甲", "electricity 东苑26 638"))
         try:
-            if workers == 1:
-                assert (await asyncio.wait_for(asyncio.shield(both), 1))["queued"]
-            else:
-                assert await asyncio.to_thread(air_started.wait, 1)
+            assert await asyncio.to_thread(lamp_started.wait, 1)
+            second = asyncio.create_task(call("甲", "electricity 东苑26638空调和照明"))
+            assert await asyncio.to_thread(repeated_air.wait, 1)
         finally:
             release.set()
-        first, second = await asyncio.gather(lamp, both)
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
-        messages = [(first_user, first["reply_text"]), (second_user, second["reply_text"])]
-        messages.extend((sent.args[2], sent.args[3].root[0].text) for sent in harness.plugin.send_message.await_args_list)
-        assert sorted(user for user, text in messages if "照明：剩余 36 度" in text) == sorted({first_user, second_user})
-        assert [user for user, text in messages if "空调：剩余 74 度" in text] == [second_user]
-        assert all("_meter_read_lines" not in result for result in (first, second))
+        results = await asyncio.gather(first, second)
+        texts = [result["reply_text"] for result in results if result["success"]]
+        assert len(texts) == 1 and "照明：剩余 36 度" in texts[0] and "空调：剩余 74 度" in texts[0]
+        assert sorted(reads) == ["air", "air", "lamp"]
+        service.electricity_queue.cooldown.clear()
+        later = await call("甲", "electricity 东苑26 638")
+        assert later["success"] and later["reply_text"] == texts[0]
 
     asyncio.run(run())
-    assert sorted(reads) == ["air", "lamp"]
+    assert reads[-2:] == ["air", "lamp"]
 
 
 def test_expired_query_keeps_finished_meter_and_occupies_slot_until_worker_exits(
@@ -1334,7 +1406,8 @@ def test_expired_query_keeps_finished_meter_and_occupies_slot_until_worker_exits
     assert reads == ["air", "lamp"]
 
 
-def test_new_double_reply_and_legacy_single_reply_share_read_receipts(harness, monkeypatch, tmp_path):
+@pytest.mark.parametrize("air_fails", [False, True])
+def test_restart_sends_each_legacy_question_in_full(harness, monkeypatch, tmp_path, air_fails):
     from campus_core.electricity_client import parse_meter_text, saved_scope
     from henu_plugin.electricity_replies import PendingReplies
 
@@ -1346,9 +1419,10 @@ def test_new_double_reply_and_legacy_single_reply_share_read_receipts(harness, m
     single = journal.add(scope, parse_meter_text("东苑26 638照明"), target)
     both = journal.add(scope, parse_meter_text("东苑26 638"), target)
     journal.remember(single, {"success": True, "reply_text": "照明：剩余 36 度", "_meter_reads": ["old-lamp"]})
-    journal.remember(both, {"success": True, "reply_text": "638室\n空调：剩余 74 度\n照明：剩余 36 度",
-                            "_meter_reads": ["old-lamp", "new-air"],
-                            "_meter_read_lines": {"old-lamp": 2, "new-air": 1}})
+    air_answer = "空调：学校接口 HTTP 503" if air_fails else "空调：剩余 74 度"
+    journal.remember(both, {"success": True, "reply_text": f"638室\n{air_answer}\n照明：剩余 36 度",
+                            "_meter_reads": ["old-lamp"] if air_fails else ["old-lamp", "new-air"],
+                            "_meter_read_lines": {"old-lamp": 2} if air_fails else {"old-lamp": 2, "new-air": 1}})
 
     async def run():
         await service.recover_electricity(harness.plugin)
@@ -1357,14 +1431,14 @@ def test_new_double_reply_and_legacy_single_reply_share_read_receipts(harness, m
 
     asyncio.run(run())
     text = "\n".join(sent.args[3].root[0].text for sent in harness.plugin.send_message.await_args_list)
-    assert text.count("照明：剩余 36 度") == 1
-    assert text.count("空调：剩余 74 度") == 1
+    assert text.count("照明：剩余 36 度") == 2
+    assert text.count(air_answer) == 1
     assert not journal.pending()
     school.assert_not_called()
 
 
-@pytest.mark.parametrize("completed", [False, True])
-def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_path, completed):
+@pytest.mark.parametrize("saved_result", [None, {"_meter_reads": ["old-read-id"]}, {"_answer_id": "new-answer-id"}])
+def test_two_instances_claim_the_same_reply_once(harness, monkeypatch, tmp_path, saved_result):
     from threading import Barrier
     from campus_core.electricity_client import parse_meter_text, saved_scope
     from henu_plugin.electricity_replies import PendingReplies
@@ -1376,8 +1450,8 @@ def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_p
     path = tmp_path / "operator.json"
     journal = PendingReplies(path)
     ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
-    if completed:
-        journal.remember(ticket, {"success": True, "reply_text": "12 度", "_meter_reads": ["old-read-id"]})
+    if saved_result:
+        journal.remember(ticket, {"success": True, "reply_text": "12 度", **saved_result})
     else:
         assert journal.claim_reads([ticket], "previous-process", seconds=-1)[ticket]
     original = PendingReplies.pending
@@ -1397,7 +1471,7 @@ def test_two_instances_claim_the_same_old_reply_once(harness, monkeypatch, tmp_p
 
     asyncio.run(run())
     harness.plugin.send_message.assert_awaited_once()
-    assert school.call_count == (not completed)
+    assert school.call_count == (saved_result is None)
     assert not original(journal)
 
 
@@ -1511,6 +1585,41 @@ def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatc
         assert db.execute("SELECT id FROM replies").fetchall() == [(ticket,)]
         assert db.execute("SELECT receipt FROM delivered").fetchall() == []
     assert state == "uncertain" and feedback in caplog.text and "QQ 回信送达待确认" in caplog.text
+    school.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["rejected", "uncertain", "delivered"])
+def test_restart_honors_a_ticket_linked_to_an_old_receipt(harness, monkeypatch, tmp_path, state):
+    import hashlib
+    from campus_core.electricity_client import parse_meter_text, saved_scope
+    from henu_plugin.electricity_replies import PendingReplies
+
+    school = Mock()
+    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+    path = tmp_path / "operator.json"
+    journal, scope, target = PendingReplies(path), saved_scope(path), ("bot", "甲")
+    address = parse_meter_text("东苑26 101照明")
+    ticket = journal.add(scope, address, target)
+    reads = ["old-read-id"]
+    receipt = hashlib.sha256(repr((scope, target, reads)).encode()).hexdigest()
+    journal.remember(ticket, {"success": True, "reply_text": "照明：剩余 36 度", "_meter_reads": reads})
+    with journal.connect() as db:
+        db.execute("INSERT INTO reply_receipts VALUES (?,?)", (ticket, receipt))
+        if state == "uncertain":
+            db.execute("INSERT INTO reply_claims VALUES (?, 'uncertain', '旧反馈号', unixepoch())", (receipt,))
+        elif state == "delivered":
+            db.execute("INSERT INTO delivered VALUES (?,unixepoch())", (receipt,))
+
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        while service.electricity_queue.tasks:
+            await asyncio.gather(*service.electricity_queue.tasks)
+
+    asyncio.run(run())
+    assert harness.plugin.send_message.await_count == (state == "rejected")
+    assert not journal.pending()
+    with journal.connect() as db:
+        assert db.execute("SELECT id FROM replies").fetchall() == ([(ticket,)] if state == "uncertain" else [])
     school.assert_not_called()
 
 

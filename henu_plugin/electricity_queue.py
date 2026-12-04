@@ -164,6 +164,8 @@ class ElectricityQueue:
         async with self.admissions:
             del self.jobs[job.key]
             unclaimed = result.pop("_unclaimed_tickets", {})
+            if result.get("success"):
+                result.setdefault("_answer_id", job.reader)
             for target, _ in job.recipients:
                 if result.get("success"):
                     self.cooldown.set((job.key, target), True)
@@ -187,25 +189,41 @@ class MeterReads:
     def __init__(self):
         self.lock = Lock()
         self.entries = OrderedDict()
+        self.answers = OrderedDict()
+
+    def answer_id(self, scope, question, reads):
+        with self.lock:
+            if not reads:
+                return None
+            keys = [(scope, question, read) for read in reads]
+            answer = next((self.answers[key] for key in keys if key in self.answers), None) or uuid4().hex
+            # Questions for the same room and table types share an answer when
+            # they share an actual read, even if another meter was read again.
+            for key in keys:
+                self.answers.setdefault(key, answer)
+                self.answers.move_to_end(key)
+            while len(self.answers) > 512:
+                self.answers.popitem(last=False)
+            return answer
 
     def read(self, scope, admitted, deadline, meter, operation, *, record=None):
         key = (scope, meter)
         with self.lock:
             entry = self.entries.get(key)
             if entry is not None and (entry[1] is None or entry[1] >= admitted):
-                future = entry[0]
+                future, _, receipt = entry
                 owner = False
             else:
                 future = Future()
-                self.entries[key] = (future, None)
+                receipt = uuid4().hex
+                self.entries[key] = (future, None, receipt)
                 self.entries.move_to_end(key)
                 owner = True
+            if record is not None:
+                record.append(receipt)
         if not owner:
             try:
-                receipt, result = future.result(timeout=max(0, deadline - time.monotonic()))
-                if record is not None:
-                    record.append(receipt)
-                return result
+                return future.result(timeout=max(0, deadline - time.monotonic()))
             except TimeoutError:
                 raise ElectricityTimeout("等待读表超时，请稍后再试。") from None
         try:
@@ -216,13 +234,10 @@ class MeterReads:
                 future.set_exception(exc)
             raise
         with self.lock:
-            self.entries[key] = (future, time.monotonic())
-            receipt = uuid4().hex
-            future.set_result((receipt, result))
-            if record is not None:
-                record.append(receipt)
+            self.entries[key] = (future, time.monotonic(), receipt)
+            future.set_result(result)
             if len(self.entries) > 256:
-                for previous, (_, finished) in self.entries.items():
+                for previous, (_, finished, _) in self.entries.items():
                     if finished is not None:
                         del self.entries[previous]
                         break

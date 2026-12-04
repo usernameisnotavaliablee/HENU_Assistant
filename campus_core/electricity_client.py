@@ -637,7 +637,7 @@ def meter_job_key(context, address):
         except MeterLookupError:
             pass  # The normal query returns the actionable choices.
         else:
-            return tuple(meters)
+            return address.meter or "both", meters
     return address
 
 

@@ -612,6 +612,8 @@ def test_meter_keys_use_verified_directory_and_waiting_read_window():
     assert key("东苑26 638照明") == key("东苑26638照明")
     assert key("东苑26 638") == key("东苑26 638空调和照明")
     assert key("东苑26 638照明") != key("东苑26 638空调")
+    ctx["directory"][0]["rooms"].pop(0)
+    assert key("东苑26 638") != key("东苑26 638照明")
 
     reads = MeterReads()
     school = Mock(side_effect=[12, 13, 14])
