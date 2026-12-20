@@ -70,7 +70,8 @@ def test_candidates_round_trip_and_conflicting_inputs_do_not_query(operator):
     atomic_write_json(path, context)
 
     async def run():
-        for address, kwargs in [("东苑26638照明", {"meter": "aircon"}), ("东苑26638 --floor 6", {"floor": "7"})]:
+        for address, kwargs in [("东苑26638照明", {"meter": "aircon"}), ("东苑26638 --floor 6", {"floor": "7"}),
+                                ("东苑26638", {"floor": "6 7"})]:
             assert not (await electricity.electricity_query(address, **kwargs))["success"]
         ambiguous = await electricity.electricity_query("东苑26 638", meter="lighting")
         assert not ambiguous["success"] and seen == []

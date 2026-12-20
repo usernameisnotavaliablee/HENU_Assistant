@@ -5,7 +5,7 @@ import os
 import shlex
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -60,14 +60,7 @@ async def electricity_query(
     """
     progress = ec.MeterProgress()
     try:
-        room = parse_meter_text(address)
-        if floor is not None:
-            floor = ec._floor(floor)
-            if not floor or (room.floor and room.floor != floor):
-                raise MeterLookupError("请指定一个明确的楼层。")
-        if meter and room.meter and meter != room.meter:
-            raise MeterLookupError("地址和 meter 指定的表型不一致。")
-        room = replace(room, meter=meter or room.meter, floor=floor or room.floor)
+        room = parse_meter_text(address, meter=meter, floor=floor)
         query = partial(ec.query_saved, context_path(), room, progress=progress,
                         deadline=time.monotonic() + QUERY_SECONDS)
         future = asyncio.get_running_loop().run_in_executor(_pool, query)

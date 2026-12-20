@@ -137,13 +137,21 @@ class MeterAddress:
         return prefixes
 
 
-def parse_meter_text(text: str) -> MeterAddress:
+def parse_meter_text(text: str, *, meter: str | None = None, floor: str | None = None) -> MeterAddress:
     text = re.sub(r"^(?:帮我查|查询|查)", "", unicodedata.normalize("NFKC", text).strip()).strip()
-    address, option, floor = text.partition("--floor")
-    floor_number = _floor(floor) if option else None
-    if option and (not floor[:1].isspace() or len(floor.split()) != 1 or not floor_number
-                   or floor_number.startswith("--")):
+    address, option, suffix = text.partition("--floor")
+    if option and not suffix[:1].isspace():
         raise MeterLookupError("楼层格式无效，请使用 --floor <楼层号>。")
+    floor_number = None
+    for value in (suffix if option else None, floor):
+        if value is None:
+            continue
+        number = _floor(value)
+        if len(value.split()) != 1 or not number or number.startswith("--"):
+            raise MeterLookupError("楼层格式无效，请使用 --floor <楼层号>。")
+        if floor_number and floor_number != number:
+            raise MeterLookupError("请指定一个明确的楼层。")
+        floor_number = number
     campus_match = re.match(r"^([^0-9]+?)校区\s*(?=[^0-9\s]|[1-8]斋)", address)
     campus = _campus_key(campus_match[1]) if campus_match else None
     if campus_match:
@@ -163,9 +171,11 @@ def parse_meter_text(text: str) -> MeterAddress:
     )
     if not match:
         raise MeterLookupError("请提供园区和房间编号。")
-    place, building_number, number, meter, both = match.groups()
-    kind = "both" if both else {"空调": "aircon", "照明": "lighting"}.get(meter)
-    return MeterAddress(_area(place), number, kind, building_number, floor_number, campus)
+    place, building_number, number, label, both = match.groups()
+    kind = "both" if both else {"空调": "aircon", "照明": "lighting"}.get(label)
+    if meter and kind and meter != kind:
+        raise MeterLookupError("地址和 meter 指定的表型不一致。")
+    return MeterAddress(_area(place), number, meter or kind, building_number, floor_number, campus)
 
 
 def matches_area(place: str, campus: str, stem: str, aliases: tuple[str, ...]) -> bool:
