@@ -4385,6 +4385,18 @@ def _resolve_campus_and_building(
     }
 
 
+def _checked_classrooms(result):
+    from campus_core.empty_classroom.models import availability_issue
+
+    data = result.to_dict()
+    issue = availability_issue(data, require_proof=True)
+    if issue:
+        data.update(rooms=[], total=None, availability_verified=False, msg=issue)
+    else:
+        data.update(availability_verified=True, msg=f"找到 {data['total']} 间空闲教室")
+    return data
+
+
 @mcp.tool()
 def empty_classroom_query(
     view: str = "free",
@@ -4538,10 +4550,7 @@ def empty_classroom_query(
             ttl_seconds=ttl_seconds,
             max_stale_seconds=max_stale_seconds,
         )
-        data = result.to_dict()
-        data["success"] = True
-        data["msg"] = f"找到 {result.total} 间空闲教室"
-        return data
+        return {"success": True, **_checked_classrooms(result)}
 
     if view == "day_matrix":
         if not term_code or week <= 0 or day_of_week <= 0:
@@ -4569,7 +4578,7 @@ def empty_classroom_query(
                 ttl_seconds=ttl_seconds,
                 max_stale_seconds=max_stale_seconds,
             )
-            slot = result.to_dict()
+            slot = _checked_classrooms(result)
             slot.update(period=p, periodName=period_name_map[p])
             periods_result.append(slot)
 
@@ -4723,6 +4732,10 @@ def _empty_classroom_occupancy_query(
         max_stale_seconds=max_stale_seconds,
     )
 
+    checked = _checked_classrooms(result)
+    if not checked["availability_verified"]:
+        return {"success": False, "msg": checked["msg"], "error_code": "classroom_unverified"}
+
     # 从缓存中查找该教室的课程
     from campus_core.empty_classroom.storage import load_parsed_schedule
 
@@ -4763,6 +4776,9 @@ def _empty_classroom_occupancy_query(
                     }
                 )
 
+    states = checked["freshness"]["roomStates"]
+    if room_name not in states["occupied" if courses else "free"]:
+        return {"success": False, "msg": "未核实该教室的课表状态", "error_code": "classroom_unverified"}
     status = "occupied" if courses else "free"
     return {
         "success": True,

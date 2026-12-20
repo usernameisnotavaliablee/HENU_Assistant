@@ -11,6 +11,7 @@ from typing import Any
 
 from langbot_plugin.api.entities.builtin.platform.message import At, MessageChain, Plain, Source
 
+from campus_core.empty_classroom.models import availability_issue
 from henu_plugin.cli import redact_cli_command
 
 PREFIX = "# 河大助手 · "
@@ -285,15 +286,16 @@ def _classroom_query_card(result: dict) -> Card:
         scope.append(str(period))
     location = ' · '.join(str(query[key]) for key in ('campusName', 'buildingName') if query.get(key))
     lines = [escape(' · '.join(scope + ([location] if location else [])))] if scope or location else []
-    stale = bool(result.get('stale') or result.get('is_stale') or freshness.get('stale'))
-    rooms = [] if stale else [room for room in result['rooms'] if isinstance(room, dict)]
-    if stale:
-        lines.append('缓存已过期，未将其中教室列为可用；请重新查询。')
+    issue = availability_issue(result)
+    if issue:
+        lines.append(issue)
         if freshness.get('fetchedAt'):
             lines.append('上次核验：' + escape(str(freshness['fetchedAt'])[:10], 20))
         if freshness.get('liveChecked') is False:
             lines.append('本次未请求上游重新核验。')
-    elif not rooms:
+        return Card('空教室', '待核验', tuple(lines))
+    rooms = [room for room in result['rooms'] if isinstance(room, dict)]
+    if not rooms:
         lines.append('这次没有查到空教室。')
     else:
         block = ''
@@ -309,8 +311,8 @@ def _classroom_query_card(result: dict) -> Card:
             block += ('\n' if block else '') + row
         if block:
             lines.append(block)
-    status = '数据已过期' if stale else (str(len(rooms)) + '间空教室' if rooms else '')
-    return Card('空教室', status, tuple(lines))
+    status = str(len(rooms)) + '间空教室' if rooms else ''
+    return Card('空教室', status, tuple(lines), '课表仅反映课程占用，临时安排以现场为准。' if rooms else '')
 
 
 def result_card(result: dict, tool: str = "henu_cli", *, private: bool = False) -> Card:
@@ -335,8 +337,15 @@ def result_card(result: dict, tool: str = "henu_cli", *, private: bool = False) 
         subtitle = "入学以来 · 有效 · 主修"
         lines = tuple(escape(line) for line in str(result.get("reply_text") or "").splitlines() if line.strip())
         return Card(title, subtitle, lines, "")
+    if tool == 'empty_classroom_query' and result.get('success') and isinstance(result.get('rooms'), list):
+        return _classroom_query_card(result)
     if tool == "library_query" or tool.startswith("empty_classroom"):
+        original = result
         result = _without_query_resource_ids(result)
+        if isinstance(result.get("data"), dict) and isinstance(result["data"].get("periods"), list):
+            for raw, slot in zip(original["data"]["periods"], result["data"]["periods"]):
+                if isinstance(raw, dict) and availability_issue(raw):
+                    slot["availability_verified"] = False
     if tool == 'library_query' and result.get('success') and isinstance(result.get('seats'), list) and isinstance(result.get('area'), dict):
         day = str(result.get('target_date') or result.get('date') or '')
         clock = str(result.get('time_window') or (str(result.get('start') or '') + '–' + str(result.get('end') or '')))
@@ -349,8 +358,6 @@ def result_card(result: dict, tool: str = "henu_cli", *, private: bool = False) 
             and not (isinstance(result.get('freshness'), dict) and result['freshness'].get('stale'))):
         from henu_plugin.library_availability import availability_card
         return availability_card(result)
-    if tool == 'empty_classroom_query' and result.get('success') and isinstance(result.get('rooms'), list):
-        return _classroom_query_card(result)
     title = TOOL_TITLES.get(tool, "美食查询" if tool == "food" else "校园服务")
     if tool == "food":
         title = {"list": "校园美食榜", "detail": "美食详情", "mine": "我的美食投稿", "venues": "美食店铺", "create": "美食草稿"}.get(cli.get("action"), title)
@@ -495,6 +502,9 @@ def result_card(result: dict, tool: str = "henu_cli", *, private: bool = False) 
                 from henu_plugin.classroom_floorplans import period_label
                 label = period_label(period.get('period', '?'), period.get('periodName'),
                                      campus=data.get('campusName') or data.get('campusCode'))
+                if period.get("availability_verified") is False:
+                    lines.append(f"**{escape(label)} · 空闲状态待核验**")
+                    continue
                 lines.append(f"**{escape(label)} · 空闲 {period.get('total', len(period['rooms']))} 间**")
                 for row in period["rooms"]:
                     lines.extend(_row_lines(row))

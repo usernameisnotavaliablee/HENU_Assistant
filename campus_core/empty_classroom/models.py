@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import math
 from typing import Any
 
 
@@ -220,3 +221,48 @@ class FreeClassroomResult:
         if self.resolved:
             result["resolved"] = self.resolved
         return result
+
+
+def availability_issue(row: dict, *, require_proof: bool = False) -> str:
+    """Return a reason to withhold room availability, before dropping scope IDs."""
+    proof = row.get("freshness")
+    if not isinstance(proof, dict):
+        proof = {}
+    age, ttl = proof.get("ageSeconds"), proof.get("ttlSeconds")
+    if (row.get("stale") or row.get("is_stale") or proof.get("stale")
+            or (type(age) in (int, float) and type(ttl) in (int, float) and not 0 <= age <= ttl)):
+        return "缓存已过期，未将其中教室列为可用；请重新查询。"
+    missing = "本次课表数据不完整，无法确认教室空闲。"
+    if (row.get("availability_verified") is False or row.get("success") is False
+            or row.get("partial") or proof.get("partial") or proof.get("refreshFailed")
+            or proof.get("refreshErrors") or proof.get("cacheHit") is False):
+        return missing
+    if not require_proof and "roomStates" not in proof:
+        return ""  # Legacy display lists have no proof object.
+    if age is None and ttl is None:
+        if proof.get("liveChecked") is not True:
+            return missing
+    elif not (proof.get("fetchedAt") and type(age) in (int, float)
+              and type(ttl) in (int, float) and math.isfinite(age) and math.isfinite(ttl)):
+        return missing
+    states = proof.get("roomStates")
+    if not isinstance(states, dict) or states.get("complete") is not True:
+        return missing
+    scope, query = states.get("scope"), row.get("query") or {}
+    fields = ("termCode", "week", "dayOfWeek", "period", "campusCode", "buildingCode")
+    if not isinstance(scope, dict) or any(k not in scope or scope[k] != query.get(k) for k in fields):
+        return missing
+    free, occupied, rooms = states.get("free"), states.get("occupied"), row.get("rooms")
+    if (not isinstance(free, list) or not isinstance(occupied, list)
+            or not all(isinstance(name, str) for name in free + occupied)
+            or not isinstance(rooms, list) or type(row.get("total")) is not int or row["total"] != len(rooms)
+            or not all(isinstance(room, dict) for room in rooms)):
+        return missing
+    if any(scope[key] and room.get(key) and room[key] != scope[key]
+           for room in rooms for key in ("campusCode", "buildingCode")):
+        return missing
+    names = {str(room.get("roomName") or room.get("room_name") or "") for room in rooms}
+    if set(free).intersection(occupied) or not names.issubset(free) or (
+            not states.get("filtered") and names != set(free)):
+        return missing
+    return ""

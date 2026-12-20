@@ -35,17 +35,8 @@ def is_classroom(result):
 
 
 def verified(row):
-    proof = row.get('freshness') if isinstance(row.get('freshness'), dict) else {}
-    if (row.get('success') is False or row.get('partial') or row.get('stale') or row.get('is_stale')
-            or proof.get('partial') or proof.get('stale') or proof.get('refreshFailed')
-            or proof.get('refreshErrors') or proof.get('cacheHit') is False):
-        return False
-    age, ttl = proof.get('ageSeconds'), proof.get('ttlSeconds')
-    if age is None and ttl is None:
-        return proof.get('liveChecked') is True
-    return (bool(proof.get('fetchedAt')) and type(age) in (int, float)
-            and type(ttl) in (int, float) and math.isfinite(age) and math.isfinite(ttl)
-            and 0 <= age <= ttl)
+    from campus_core.empty_classroom.models import availability_issue
+    return not availability_issue(row, require_proof=True)
 
 
 def _room_number(row, campus, building):
@@ -66,30 +57,13 @@ def _room_states(row, campus, building):
     """Use explicit same-query coverage; never infer occupancy from absence."""
     if not verified(row):
         return {}
-    proof = row.get('freshness', {}).get('roomStates')
-    query = row.get('query') or {}
-    if not isinstance(proof, dict) or proof.get('complete') is not True:
+    proof = row['freshness']['roomStates']
+    if proof['scope']['campusCode'] != campus or proof['scope']['buildingCode'] != building:
         return {}
-    scope = proof.get('scope')
-    fields = ('termCode', 'week', 'dayOfWeek', 'period', 'campusCode', 'buildingCode')
-    if (not isinstance(scope, dict) or any(scope.get(k) != query.get(k) or k not in scope for k in fields)
-            or scope.get('campusCode') != campus or scope.get('buildingCode') != building):
-        return {}
-    free, occupied = proof.get('free'), proof.get('occupied')
-    rooms = row.get('rooms')
-    if (not isinstance(free, list) or not isinstance(occupied, list)
-            or not all(isinstance(name, str) for name in free + occupied)
-            or not isinstance(rooms, list) or type(row.get('total')) is not int
-            or row['total'] != len(rooms) or set(free) & set(occupied)):
-        return {}
-    actual = {_room_number(item, campus, building) for item in rooms}
+    free, occupied = proof['free'], proof['occupied']
     free_numbers = {_room_number({'roomName': name}, campus, building) for name in free}
     occupied_numbers = {_room_number({'roomName': name}, campus, building) for name in occupied}
     if (free_numbers - {''}) & (occupied_numbers - {''}):
-        return {}
-    if not (actual - {''}) <= free_numbers:
-        return {}
-    if not proof.get('filtered') and actual != free_numbers:
         return {}
     states = {}
     for names, state in ((free, 'free'), (occupied, 'occupied')):

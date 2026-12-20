@@ -333,6 +333,10 @@ class HenuCliSafe(HenuCli):
         return any(marker in text for marker in ("empty_classroom", "空教室", "空闲教室"))
 
     def _format_empty_classroom_reply(self, result: dict[str, Any]) -> str:
+        from campus_core.empty_classroom.models import availability_issue
+        if isinstance(result.get("rooms"), list):
+            if issue := availability_issue(result):
+                return issue
         rooms = [item for item in (result.get("rooms") or []) if isinstance(item, dict)]
         data = [item for item in (result.get("data") or []) if isinstance(item, dict)]
         total = result.get("total")
