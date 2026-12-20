@@ -4,12 +4,10 @@ import asyncio
 import contextlib
 import contextvars
 import hashlib
-import os
 import re
-import shlex
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,7 +16,7 @@ from langbot_plugin.api.entities.builtin.provider import session as provider_ses
 import mcp_server
 from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
-from henu_mcp.tools import server_impl
+from henu_mcp.tools import electricity, server_impl
 from henu_plugin.electricity_errors import failure as electricity_failure, reply_feedback_id
 from henu_plugin.electricity_queue import DeferredReply, ElectricityQueue, MeterReads
 from henu_plugin.electricity_replies import PendingReplies, answer_receipt, journal_busy, qq_send_rejected, retry_journal
@@ -57,7 +55,7 @@ from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QuizError, RainQuiz
 
 _RUNTIME_STATE_LOCK = threading.RLock()
 _CURRENT_IDENTITY: threading.local = threading.local()
-_ELECTRICITY_QUERY_SECONDS = 20.0
+_ELECTRICITY_QUERY_SECONDS = electricity.QUERY_SECONDS
 
 
 def _format_electricity_outcomes(outcomes):
@@ -171,30 +169,6 @@ def _int(value: Any, default: int) -> int:
 def _clean_session_id(value: Any) -> str:
     text = _text(value)
     return "" if text in {"", "0", "None", "none"} else text
-
-
-def _electricity_context_path() -> Path | None:
-    """运营者导入的云缴费上下文；相对路径以插件根目录为准。"""
-    value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "")
-    if not value:
-        try:
-            lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:
-            lines = ()
-        except UnicodeError:
-            raise electricity_client.ElectricityInputError(
-                "无法按 UTF-8 读取电费配置，请联系管理员。"
-            ) from None
-        for line in lines:
-            key, sep, raw = line.partition("=")
-            if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
-                try:
-                    value = (shlex.split(raw, comments=True) or [""])[0]
-                except ValueError:
-                    raise electricity_client.ElectricityInputError(
-                        "电费配置 HENU_ELECTRICITY_CONTEXT 的引号不完整，请联系管理员。"
-                    ) from None
-    return ENV_FILE.parent / Path(value.strip()).expanduser() if value.strip() else None
 
 
 class HenuPluginService:
@@ -1050,9 +1024,7 @@ class HenuPluginService:
             return electricity_failure(ValueError("missing private route"), registration=True)
         target = (bot, identity.sender_id)
         try:
-            path = _electricity_context_path()
-            if path is None:
-                raise electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。")
+            path = electricity.context_path(ENV_FILE)
             context = await asyncio.to_thread(electricity_client._load_context, path)
             scope = electricity_client._scope(context)
             choice_key = (target, path, scope)
@@ -1182,7 +1154,7 @@ class HenuPluginService:
 
     async def recover_electricity(self, plugin):
         try:
-            path = _electricity_context_path()
+            path = electricity.context_path(ENV_FILE, required=False)
         except (electricity_client.ElectricityInputError, OSError, RuntimeError) as exc:
             electricity_failure(exc)
             return
@@ -1221,16 +1193,9 @@ class HenuPluginService:
     def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, progress=None,
                            read_meter=None, format_outcomes=_format_electricity_outcomes):
         try:
-            path = path or _electricity_context_path()
-            if path is None:
-                raise electricity_client.ElectricityInputError("电费查询尚未配置，请联系管理员。")
-            kwargs = {"expected_scope": scope} if scope is not None else {}
-            if progress is not None:
-                kwargs["progress"] = progress
-            if read_meter is not None:
-                kwargs["read_meter"] = read_meter
             outcomes = electricity_client.query_saved(
-                path, address or _text(params.get("text")), deadline=deadline, **kwargs,
+                path or electricity.context_path(ENV_FILE), address or _text(params.get("text")),
+                deadline=deadline, expected_scope=scope, progress=progress, read_meter=read_meter,
                 on_meter_error=_electricity_meter_error)
         except electricity_client.ElectricityLookupError as exc:
             lines = [str(exc)]
@@ -1239,9 +1204,7 @@ class HenuPluginService:
                 lines.append("回复编号，或复制一条电费命令重查。")
             return {
                 "success": False, "msg": str(exc), "reply_text": "\n".join(lines),
-                "candidates": [{"campus": item.campus, "building": item.building, "room": item.room,
-                                "floor": item.floor, "meter": item.meter, "command_text": item.command_text}
-                               for item in exc.candidates],
+                "candidates": [asdict(item) for item in exc.candidates],
             }
         except (electricity_client.ElectricityError, OSError) as exc:
             return electricity_failure(exc)

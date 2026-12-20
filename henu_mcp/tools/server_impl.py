@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import requests
 from mcp.server.fastmcp import FastMCP
 
+from henu_mcp.tools import electricity
 from henu_mcp.core.cas_session import (
     extract_cas_cookies as _extract_ids_cas_cookies,
     merge_cas_cookies as _merge_cas_cookies,
@@ -66,6 +67,7 @@ from henu_mcp.core.secure_storage import (
 )
 
 mcp = FastMCP("henu-campus-unified")
+electricity.register(mcp)
 BASE_DIR = Path(__file__).resolve().parents[2]
 PERIOD_TIME_FILE = BASE_DIR / "period_time_config.json"
 PERIOD_CALIBRATION_STATE_FILE = BASE_DIR / "period_time_calibration_state.json"

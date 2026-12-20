@@ -4,7 +4,7 @@ import argparse
 from typing import Any
 
 from henu_mcp.tools import server_impl as _impl
-from henu_mcp.tools import account, course, empty_classroom, library, resources, schedule, seminar, yunfz
+from henu_mcp.tools import account, course, electricity, empty_classroom, library, resources, schedule, seminar, yunfz
 
 
 mcp = _impl.mcp
@@ -59,6 +59,7 @@ yunfz_checksleep_query = yunfz.yunfz_checksleep_query
 yunfz_activity_query = yunfz.yunfz_activity_query
 yunfz_collection_query = yunfz.yunfz_collection_query
 
+electricity_query = electricity.electricity_query
 empty_classroom_query = empty_classroom.empty_classroom_query
 empty_classroom_sync = empty_classroom.empty_classroom_sync
 resource_registry_query = resources.resource_registry_query
