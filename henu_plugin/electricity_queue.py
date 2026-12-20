@@ -57,8 +57,8 @@ class Job:
     result: asyncio.Future = field(default_factory=asyncio.Future)
     reader: str = field(default_factory=lambda: uuid4().hex)
     admitted: float = field(default_factory=time.monotonic)
-    inline: tuple | None = None
-    tickets: dict = field(default_factory=dict)
+    # None 代表当轮直接回答，其余键是 SQLite 票据编号。
+    tickets: dict[int | None, tuple] = field(default_factory=dict)
 
 
 class ElectricityQueue:
@@ -83,7 +83,7 @@ class ElectricityQueue:
     def running(self):
         return self.jobs[:self.workers]
 
-    async def submit(self, plugin, path, scope, address, timeout, *, target=None, key=None, recovered=()):
+    async def submit(self, plugin, path, scope, address, timeout, *, target=None, key=None, recovered=None):
         job = Job((path, scope, key or address), address, timeout)
         try:
             self.start(plugin, self._run(plugin, job, target, recovered))
@@ -98,20 +98,21 @@ class ElectricityQueue:
 
     async def _defer(self, job, target):
         path, scope, _ = job.key
-        previous = next((n for n, recipient in job.tickets.items() if recipient == target), None)
+        previous = next((n for n, recipient in job.tickets.items() if n is not None and recipient == target), None)
         ticket = await asyncio.to_thread(PendingReplies(path).add, scope, job.address, target,
                                          job.reader if job in self.running else None, previous)
-        job.tickets.pop(previous, None)
+        if previous is not None:
+            job.tickets.pop(previous)
         job.tickets[ticket] = target
         return ticket
 
     async def _recover_cancelled(self, plugin, job, target):
         try:
             async with self.changed:
-                if job.inline != target:
+                if job.tickets.get(None) != target:
                     return
                 ticket = await self._defer(job, target)
-                job.inline = None
+                del job.tickets[None]
                 if not job.finished:
                     return
             path, scope, _ = job.key
@@ -121,29 +122,30 @@ class ElectricityQueue:
 
     async def _register(self, request, target, recovered):
         job = next((j for j in self.jobs if j.key == request.key and not j.finished), request)
-        if job is request and not recovered:
+        if recovered:
+            job.tickets.update(recovered)
+            request.result.set_result({})
+            return job is request
+
+        position = len(self.jobs) if job is request else self.jobs.index(job)
+        if job is request:
             if self.cooldown.get((job.key, target)):
                 job.result.set_result({"success": False, "msg": "这块表刚查过，请 10 秒后再试。"})
                 return False
-            if len(self.jobs) >= self.workers + self.capacity:
+            if position >= self.workers + self.capacity:
                 raise RuntimeError("queue full")
-            if len(self.jobs) < self.workers:
-                job.inline = target
+            if position < self.workers:
+                job.tickets[None] = target
                 return True
 
-        if recovered:
-            job.tickets.update((ticket, recipient) for recipient, ticket in recovered)
-        else:
-            await self._defer(job, target)
-        ahead = len(self.jobs) if job is request else self.jobs.index(job)
-        if ahead < self.workers:
-            ahead = 0
+        await self._defer(job, target)
+        ahead = position if position >= self.workers else 0
         text = (f"已排队，前面还有 {ahead} 笔查询。查到后我会发给你。" if ahead
                 else "这笔电费正在查，查到后会回到本私聊。")
         receipt = {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
         request.result.set_result(receipt)
-        if target and target == job.inline:
-            job.inline = None
+        if target == job.tickets.get(None):
+            del job.tickets[None]
             job.result.set_result(receipt)
         return job is request
 
@@ -157,8 +159,7 @@ class ElectricityQueue:
                 return
             self.jobs.append(job)
             await self.changed.wait_for(lambda: job in self.running)
-            tickets = list(job.tickets)
-            inline = job.inline
+            tickets = [ticket for ticket in job.tickets if ticket is not None]
 
         path, scope, _ = job.key
         journal = PendingReplies(path)
@@ -168,7 +169,7 @@ class ElectricityQueue:
         try:
             if tickets:
                 claims = await asyncio.to_thread(journal.claim_reads, tickets, job.reader)
-            if inline or any(claims.values()):
+            if None in job.tickets or any(claims.values()):
                 deadline = time.monotonic() + job.timeout
                 read = partial(self.reads.read, (path, scope), job.admitted, deadline, record=reads)
                 query = partial(query_reply, path, job.address, progress=progress, expected_scope=scope,
@@ -180,10 +181,10 @@ class ElectricityQueue:
         except Exception as exc:
             result = failure(exc)
 
-        async with self.changed:
-            job.finished = True
-            sends = self._dispatch(plugin, job, result, reads, claims)
         try:
+            async with self.changed:
+                job.finished = True
+                sends = self._dispatch(plugin, job, result, reads, claims)
             # 超时只结束等待。后台请求真正结束后才能把并发名额交给下一单。
             if future is not None:
                 await asyncio.gather(future, return_exceptions=True)
@@ -195,50 +196,50 @@ class ElectricityQueue:
 
     def _dispatch(self, plugin, job, result, reads, claims):
         path, scope, _ = job.key
-        answer = None
+        routes = {}
         if isinstance(result, list):
             try:
                 reply = format_readings(result)
-                answer = self.reads.answer(job.address.meter, result, reads)
+                routes = self.reads.routes(job.address.meter, result, reads)
                 result = reply
             except (ec.ElectricityError, KeyError, TypeError, AttributeError) as exc:
                 result = failure(exc)
-        if result and result.get("success"):
-            for target in [job.inline, *job.tickets.values()]:
-                if target:
-                    self.cooldown.set((job.key, target), True)
-        if job.inline:
-            if answer and job.inline in answer.routes:
-                job.inline = None
-                job.result.set_result({"success": False, "msg": "这次读表结果已在本私聊处理。"})
-            else:
-                if answer:
-                    answer.routes[job.inline] = "inline"
-                job.result.set_result(result)
-
-        sends = []
-        for ticket, target in job.tickets.items():
+        # 同一读数按收件人去重。None 表示当轮已答，其他值是首次排队时的回信编号。
+        sends, retry = [], {}
+        for ticket, target in list(job.tickets.items()):
+            if result and result.get("success"):
+                self.cooldown.set((job.key, target), True)
+            if ticket is None:
+                if target in routes:
+                    del job.tickets[None]
+                    job.result.set_result({"success": False, "msg": "这次读表结果已在本私聊处理。"})
+                else:
+                    routes[target] = None
+                    job.result.set_result(result)
+                continue
             claim = claims.get(ticket, True)
             if claim is None:
                 continue
             if not claim or not result:
-                sends.append(self._retry(plugin, job, target, ticket))
+                retry[ticket] = target
                 continue
-            inline = answer and answer.routes.setdefault(target, "queued") == "inline"
-            payload = dict(result, _answer_id=answer.id) if answer else result
+            answer = routes.setdefault(target, job.reader)
+            payload = dict(result, _answer_id=answer) if answer else result
             sends.append(self._deliver(plugin, path, scope, job.address, target, ticket, payload,
-                                       reader=job.reader, inline=inline))
+                                       reader=job.reader, inline=answer is None))
+        if retry:
+            sends.append(self._retry(plugin, job, retry))
         return asyncio.gather(*sends)
 
-    async def _retry(self, plugin, job, target, ticket):
+    async def _retry(self, plugin, job, tickets):
+        # 同一任务只释放和重排一次，不等超时的读表线程退出。
         path, scope, _ = job.key
         try:
-            await retry_journal(PendingReplies(path).release_read, ticket, job.reader)
+            await retry_journal(PendingReplies(path).release_reads, tickets, job.reader)
+            await asyncio.sleep(1)
+            await self.submit(plugin, path, scope, job.address, job.timeout, recovered=tickets)
         except Exception as exc:
             failure(exc)
-            return
-        await asyncio.sleep(1)
-        await self.submit(plugin, path, scope, job.address, job.timeout, recovered=((target, ticket),))
 
     async def recover(self, plugin, path, timeout, *, retry=False):
         journal = PendingReplies(path)
@@ -254,7 +255,7 @@ class ElectricityQueue:
         unread = {}
         for ticket, scope, address, target, result in rows:
             if result is None:
-                unread.setdefault((scope, address), []).append((target, ticket))
+                unread.setdefault((scope, address), {})[ticket] = target
             else:
                 self.start(plugin, self._deliver(plugin, path, scope, address, target, ticket, result))
         for (scope, address), recipients in unread.items():
@@ -294,12 +295,6 @@ class ElectricityQueue:
 
 
 @dataclass
-class Answer:
-    id: str = field(default_factory=lambda: uuid4().hex)
-    routes: dict[tuple, str] = field(default_factory=dict)
-
-
-@dataclass
 class MeterRead:
     share_until: float
     future: Future = field(default_factory=Future)
@@ -313,16 +308,16 @@ class MeterReads:
         self.lock = Lock()
         self.entries = {}
 
-    def answer(self, meter, outcomes, reads):
+    def routes(self, meter, outcomes, reads):
         # 同一次读表可以回答不同问题。单表、双表和只查到一半要分开去重。
         room = tuple(outcomes[0].get(k) for k in ("campus", "building", "floor", "room"))
         values = tuple((r["meter"], r.get("quantity"), r.get("unit")) for r in outcomes)
         question = room, meter or "both", values
         with self.lock:
-            answer = next((r.answers[question] for r in reads if question in r.answers), None) or Answer()
+            routes = next((r.answers[question] for r in reads if question in r.answers), {})
             for read in reads:
-                read.answers.setdefault(question, answer)
-            return answer
+                read.answers.setdefault(question, routes)
+            return routes
 
     def read(self, scope, admitted, deadline, meter, operation, *, record=None):
         key = (scope, meter)

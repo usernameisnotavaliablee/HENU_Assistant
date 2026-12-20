@@ -1,4 +1,4 @@
-"""Private journal of QQ replies promised after the model's turn ends."""
+"""QQ 私聊回信记录，负责跨进程认领、去重和重启恢复。"""
 import asyncio
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -23,12 +23,10 @@ def journal_busy(exc):
 
 
 def answer_receipt(scope, target, address, result):
-    answer = result.get("_answer_id")
-    if answer:
+    if answer := result.get("_answer_id"):
         identity = (scope, target, "answer", answer)
     elif reads := result.get("_meter_reads"):
-        # Legacy read IDs identify the physical reads. The ticket still says
-        # which meters were requested, including a meter that failed to read.
+        # 旧票据只存读数编号，还需区分单表和双表。
         identity = (scope, target, address.meter or "both", sorted(reads))
     else:
         return None
@@ -41,8 +39,7 @@ def qq_rejection(exc):
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
     elif isinstance(exc, ActionCallError):
-        # The QQ host adapter reports explicit HTTP rejections with this fixed
-        # message. The SDK can wrap the exception type while relaying it.
+        # 只认宿主明确拒绝的固定格式，其他异常保留送达未知状态。
         match = re.fullmatch(r"(?:ActionCallError: )*(?:ValueError: )?Failed to send private message: HTTP (\d{3})", str(exc))
         status = int(match[1]) if match else 0
     else:
@@ -79,8 +76,6 @@ def _decode_pending(scope, address, bot, sender, result):
     if result is None:
         return scope, address, (bot, sender), None
     result = json.loads(result)
-    if not isinstance(result, dict):
-        raise ValueError("invalid reply result")
     message = result.get("reply_text") or result.get("msg")
     reads, choices = result.get("_meter_reads", []), result.get("candidates", [])
     answer = result.get("_answer_id", "legacy")
@@ -99,17 +94,15 @@ class PendingReplies:
         self.path = Path(f"{context_path}.queue.sqlite3")
 
     @contextmanager
-    def connect(self):
-        # The file contains private reply routes and rooms. Set its mode before SQLite opens it.
+    def connect(self, *, write=False):
+        # 先限制文件权限，再交给 SQLite 打开。
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
+        with os.fdopen(fd, "rb"):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
                 raise PermissionError("invalid reply journal owner or type")
             if info.st_mode & 0o077:
                 os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
         with closing(sqlite3.connect(self.path, timeout=0.1)) as db, db:
             if db.execute("PRAGMA user_version").fetchone() == (0,):
                 db.executescript("""
@@ -131,16 +124,15 @@ class PendingReplies:
                     PRAGMA user_version = 1;
                     COMMIT;
                 """)
-            if not self._read_leases_have_reader(db):
+            if write:
                 db.execute("BEGIN IMMEDIATE")
-                if not self._read_leases_have_reader(db):
-                    # Existing leases must keep their original expiry.
+                # 与其他实例互斥升级旧表，保留既有租约的到期时间。
+                if not any(row[1] == "reader" for row in db.execute("PRAGMA table_info(reply_read_leases)")):
                     db.execute("ALTER TABLE reply_read_leases ADD COLUMN reader TEXT")
-                db.commit()
             yield db
 
     def add(self, scope, address, target, reader=None, previous=None):
-        with self.connect() as db:
+        with self.connect(write=True) as db:
             # 另一实例可能已经完成本机仍在排队的旧票。
             if previous is not None and db.execute(
                 "SELECT 1 FROM replies WHERE id=? AND result IS NULL", (previous,)
@@ -157,21 +149,14 @@ class PendingReplies:
             db.execute("UPDATE replies SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), ticket))
 
     def claim_reads(self, tickets, reader, seconds=60):
-        """True if leased, False if busy, None if the ticket has already been handled."""
-        if not tickets:
-            return {}
+        """True 表示可读，False 表示稍后再试，None 表示已处理。"""
         try:
-            with self.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with self.connect(write=True) as db:
                 return {ticket: self._claim_read(db, ticket, reader, seconds) for ticket in tickets}
         except sqlite3.OperationalError as exc:
             if not journal_busy(exc):
                 raise
             return dict.fromkeys(tickets, False)
-
-    @staticmethod
-    def _read_leases_have_reader(db):
-        return any(column[1] == "reader" for column in db.execute("PRAGMA table_info(reply_read_leases)"))
 
     @staticmethod
     def _claim_read(db, ticket, reader, seconds):
@@ -182,13 +167,13 @@ class PendingReplies:
             WHERE reply_read_leases.reader=excluded.reader OR reply_read_leases.expires <= unixepoch()""",
             (ticket, reader, seconds)).rowcount)
 
-    def release_read(self, ticket, reader):
-        with self.connect() as db:
-            db.execute("DELETE FROM reply_read_leases WHERE ticket=? AND reader=?", (ticket, reader))
+    def release_reads(self, tickets, reader):
+        with self.connect(write=True) as db:
+            db.executemany("DELETE FROM reply_read_leases WHERE ticket=? AND reader=?",
+                           ((ticket, reader) for ticket in tickets))
 
     def claim_reply(self, ticket, receipt, result, reader=None, feedback=None, inline=False):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connect(write=True) as db:
             row = db.execute("""SELECT scope, bot, sender, address, link.receipt
                 FROM replies
                 LEFT JOIN reply_read_leases AS lease ON lease.ticket = replies.id
@@ -203,8 +188,7 @@ class PendingReplies:
                 receipt = previous
             elif reads := result.get("_meter_reads"):
                 old_receipt = hashlib.sha256(repr((scope, (bot, sender), sorted(reads))).encode()).hexdigest()
-                # Old per-meter hashes lack the question. Reuse an old claim
-                # only when a linked ticket identifies the same request type.
+                # 最早的回执没有表型，必须先核对关联票据。
                 linked = db.execute("""SELECT 1 FROM reply_receipts JOIN replies ON replies.id=reply_receipts.ticket
                     WHERE receipt=? AND CASE WHEN json_valid(address)
                     THEN coalesce(json_extract(address, '$.meter'), 'both') END=?""",
@@ -221,8 +205,7 @@ class PendingReplies:
                 return None
             if state:
                 return None
-            # Persist uncertainty before entering the transport. A terminated
-            # process may have handed the message to QQ without seeing its ACK.
+            # 先记为送达未知，避免 QQ 已收件、进程没收到确认时重复发送。
             db.execute(
                 "INSERT INTO reply_claims VALUES (?, 'uncertain', ?, unixepoch())",
                 (receipt, feedback or reply_feedback_id()),
@@ -249,8 +232,7 @@ class PendingReplies:
     def pending(self):
         if not self.path.exists():
             return []
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.connect(write=True) as db:
             db.create_function("new_feedback", 0, reply_feedback_id)
             db.execute("UPDATE reply_claims SET state='uncertain', feedback=new_feedback() WHERE state='sending'")
             candidates = db.execute("""SELECT id, CAST(scope AS BLOB), CAST(address AS BLOB),
@@ -270,8 +252,7 @@ class PendingReplies:
                 if saved and (saved.get("_answer_id") or saved.get("_meter_reads")):
                     pending.append((ticket, *row))
                     continue
-                # Old tickets without read IDs stored the resolved room only
-                # in successful reply text. Preserve their duplicate handling.
+                # 旧票据没有读数编号，成功时按回信中的正式房号和表型去重。
                 completed = saved and saved.get("success") and saved.get("reply_text")
                 question = (row[1].meter or "both") if completed else address
                 key = (scope, bot, sender, result, question)
