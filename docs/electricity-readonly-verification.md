@@ -273,3 +273,20 @@ printf '%s\n' '东苑25 534照明' | "$PY" -B -m campus_core.electricity_client 
 python -m pytest -q tests/test_electricity_*.py tests/test_qq_unified_responses.py tests/test_wmxy_auth.py
 HENU_TEST_ELECTRICITY_REAL_WAIT=1 python -m pytest -q tests/test_qq_unified_responses.py -k timeout_keeps_slot
 ```
+
+## 2026-12-20 第二轮精简
+
+代码提交 `589e45c`。相对首轮交付 `2b64eca`，生产 Python 代码净减 204 行。相对最初的 `55409d5`，查询、认证和部署脚本共减 228 行，QQ 插件减 132 行，独立 MCP 与统一服务注册增加 86 行，合计净减 274 行。统计排除测试与文档。
+
+```bash
+git diff --shortstat 2b64eca 589e45c -- '*.py' ':!tests'
+git diff --shortstat 55409d5 589e45c -- '*.py' ':!tests'
+```
+
+原版六个测试文件的 236 项在新代码上全部通过。本轮保留首轮的 254 项测试，增加 1 项空读数合查回归，255 项全部通过。按真实时钟验证排队超时，等待 40 秒后通过。
+
+另外对首轮和本轮实现做了本地合成对照。25,000 组选表输入、30 组学校目录请求和 100 种双表响应组合均一致。双表测试以正常、缺值、错误格式、401、403、登录过期、503、超时、跳转、非 JSON 十种状态两两组合，核对读数、错误和读表顺序，忽略查询时间。
+
+单独解压 MCP 包后，从包外启动 stdio 进程，客户端发现唯一只读工具，调用返回楼层候选，再用合成学校响应验证照明读数。本次未连接学校和真实 QQ。
+
+全仓共 1289 项通过、2 项跳过。唯一失败仍为原分支空教室卡片缺少「现场为准」的断言。Python 3.13 编译与 LangBot 插件构建通过。
