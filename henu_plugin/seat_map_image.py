@@ -7,6 +7,8 @@ import io
 import math
 from statistics import median
 
+from campus_core.seat_state import seat_state
+
 COLORS = {
     "free": (35, 155, 112),
     "reserved": (220, 74, 74),
@@ -14,19 +16,6 @@ COLORS = {
     "closed": (93, 106, 122),
     "unknown": (157, 165, 176),
 }
-
-
-def seat_state(row):
-    status, name = str(row.get("status")), str(row.get("status_name") or "")
-    if status == "1" and name in {"", "空闲", "可用"}:
-        return "free"
-    if status == "2" and name == "已预约":
-        return "reserved"
-    if name in {"使用中", "在用", "已占用"}:
-        return "in_use"
-    if name in {"暂停使用", "已关闭", "不可用"}:
-        return "closed"
-    return "unknown"
 
 
 def render_seat_map(title, window, rows, fetched):

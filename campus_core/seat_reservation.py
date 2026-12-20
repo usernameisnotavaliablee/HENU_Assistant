@@ -15,6 +15,7 @@ import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
+from .seat_state import seat_state
 from .time_utils import _now_dt, TimeUtilsMixin
 
 
@@ -325,7 +326,10 @@ class SeatReservationMixin:
         resp = self._post_json("/v4/Space/seat", seat_query_payload)
         if resp.get("code") != 0:
             raise RuntimeError(self._resp_msg(resp, "查询座位失败"))
-        return ((resp.get("data") or {}).get("list") or [])
+        seats = (resp.get("data") or {}).get("list")
+        if not isinstance(seats, list) or not all(isinstance(row, dict) for row in seats):
+            raise RuntimeError("学校未返回有效座位列表，余座未知")
+        return seats
 
     @staticmethod
     def _seat_status(seat: dict[str, Any]) -> str:
@@ -404,7 +408,18 @@ class SeatReservationMixin:
                 preferred_time=preferred_time,
                 preferred_end_time=preferred_end_time,
             )
-            seats = self._query_seats(plan["seat_query"])
+            query = plan["seat_query"]
+            start, end = query["start_time"], query["end_time"]
+            if plan["space_type"] == "1":
+                if query["day"] != target_day:
+                    raise ValueError("学校未开放指定日期，请重新选择日期")
+                if preferred_end_time and (start, end) != (
+                    self._to_hhmm(preferred_time), self._to_hhmm(preferred_end_time)
+                ):
+                    raise ValueError("学校未提供完整的指定时段，请重新选择时间")
+            elif not query["begdate"] <= target_day <= query["enddate"] or preferred_end_time:
+                raise ValueError("学校只提供按周期查询，无法确认指定日期或时段的余座")
+            seats = self._query_seats(query)
         except Exception as exc:
             return {
                 "success": False,
@@ -421,21 +436,23 @@ class SeatReservationMixin:
         status_counts: dict[str, int] = {}
         available_seats: list[dict[str, Any]] = []
         for seat in seats:
-            if not isinstance(seat, dict):
-                continue
-            status = self._seat_status(seat)
-            status_counts[status or "unknown"] = status_counts.get(status or "unknown", 0) + 1
-            if status == "1":
+            state = seat_state(seat)
+            status = self._seat_status(seat) if state != "unknown" else "unknown"
+            status_counts[status] = status_counts.get(status, 0) + 1
+            if state == "free":
                 available_seats.append(self._seat_summary(seat))
 
+        unknown = status_counts.get("unknown", 0)
         return {
             "success": True,
-            "msg": f"查询成功，{len(available_seats)}/{len(seats)} 个座位可用",
+            "msg": (f"已确认 {len(available_seats)} 个可用，{unknown} 个状态未知，余座总数未确认"
+                    if unknown else f"查询成功，{len(available_seats)}/{len(seats)} 个座位可用"),
             "area": {"id": resolved_area_id, "name": area_name},
             "target_date": target_day,
-            "time_window": plan.get("time_window", ""),
+            "time_window": self._format_time_window(start, end),
             "total_count": len(seats),
-            "available_count": len(available_seats),
+            "unknown_count": unknown,
+            "available_count": None if unknown else len(available_seats),
             "returned_count": len(available_seats),
             "truncated": False,
             "seats": available_seats,
@@ -832,7 +849,7 @@ class SeatReservationMixin:
                 "area": {"id": area_id, "name": area_name},
             }
 
-        if str(target_seat.get("status")) != "1":
+        if seat_state(target_seat) != "free":
             return {
                 "success": False,
                 "retryable": True,

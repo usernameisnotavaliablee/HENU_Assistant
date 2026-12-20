@@ -196,7 +196,8 @@ def _fetch_seats(cookies, area, target, start, end):
             return {"success": False, "windows": windows[:20]}
         response = bot._post_json("/v4/Space/seat", payload)
         rows = (response.get("data") or {}).get("list")
-        if response.get("code") != 0 or not isinstance(rows, list) or len(rows) > 2000:
+        if (response.get("code") != 0 or not isinstance(rows, list) or len(rows) > 2000
+                or not all(isinstance(r, dict) for r in rows)):
             return {"success": False}
         safe = [
             {
@@ -212,7 +213,6 @@ def _fetch_seats(cookies, area, target, start, end):
                 )
             }
             for r in rows
-            if isinstance(r, dict)
         ]
         free = [
             str(r["no"])
@@ -371,7 +371,9 @@ def seat_card(area, window, result, image_ok=False):
     lines = [
         escape(name),
         day + " " + start + "–" + end,
-        f"剩余 {available} 座" + (f" · 已预约 {reserved} 座" if type(reserved) is int else " · 已预约数量未返回"),
+        (f"已确认空闲 {len(seats)} 座 · {result['unknown_count']} 座状态未知，余座总数未确认"
+         if result.get("unknown_count") else f"剩余 {available} 座")
+        + (f" · 已预约 {reserved} 座" if type(reserved) is int else " · 已预约数量未返回"),
         "高清图按学校坐标重绘，颜色对应本次查询时段。"
         if image_ok
         else "座位图没能显示，下面仍可按座位号选择。",

@@ -228,17 +228,17 @@ class HenuCliSafe(HenuCli):
         lines = [
             f"图书馆座位查询完成：{available}/{total} 个可用。"
             if isinstance(available, int)
-            else f"图书馆座位查询完成，共返回 {total} 个座位。"
+            else result.get("msg") or f"图书馆座位查询完成，共返回 {total} 个座位，余座未知。"
         ]
         for seat in seats[:10]:
-            seat_no = self._first_text(seat, "seat_no", "seatNo", "seat_number", "seatNumber", "name", "id")
+            seat_no = self._first_text(seat, "no", "seat_no", "seatNo", "seat_number", "seatNumber", "name", "id")
             status = self._first_text(seat, "status", "status_text", "state", "state_text")
             location = self._first_text(seat, "location", "area_name", "areaName")
             label = seat_no or "未命名座位"
             details = "，".join(part for part in (location, status) if part)
             lines.append(f"- {label}{'：' + details if details else ''}")
-        if total > len(seats):
-            lines.append(f"……还有 {total - len(seats)} 个座位未展示。")
+        if len(seats) > 10:
+            lines.append(f"……还有 {len(seats) - 10} 个空闲座位未展示。")
         lines.append(
             "需要预约时，请使用返回的准确座位号调用 "
             "library reserve --location <区域> --seat-no <座位号>，并补充日期和时间。"

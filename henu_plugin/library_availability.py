@@ -10,6 +10,7 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
+from campus_core.seat_state import seat_state
 from henu_plugin.qq_cards import Card, card_chain, escape
 
 ZONE = ZoneInfo('Asia/Shanghai')
@@ -132,15 +133,8 @@ def _fetch(cookies, target, start, end):
                 seats = (response.get('data') or {}).get('list')
                 if response.get('code') != 0 or not isinstance(seats, list):
                     return None
-                # School response verified 2026-10-20 also has 2/已预约.
-                # Other new enums/containers/bools are not zero seats.
-                if any(not isinstance(seat, dict) or type(seat.get('status')) not in (str, int)
-                       or not (str(seat['status']) in {'0', '1'} or
-                               str(seat['status']) == '2' and seat.get('status_name') == '已预约')
-                       or str(seat['status']) == '1' and seat.get('status_name', '') not in {'', '空闲', '可用'}
-                       for seat in seats):
-                    return None
-                return sum(1 for seat in seats if isinstance(seat, dict) and client._seat_status(seat) == '1')
+                states = [seat_state(seat) for seat in seats]
+                return None if "unknown" in states else states.count("free")
             except Exception:
                 return None
             finally:
