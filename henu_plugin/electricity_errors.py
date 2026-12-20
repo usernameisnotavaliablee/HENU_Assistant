@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 import re
 import sys
+from traceback import walk_tb
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -25,12 +26,8 @@ def _source_version(filename):
         return "unknown"
 
 
-def _feedback_id(number):
+def reply_feedback_id(number=303):
     return f"电费-{number}-{uuid4().hex[:16].upper()}"
-
-
-def reply_feedback_id():
-    return _feedback_id(303)
 
 
 def failure(exc, *, registration=False, ticket=None, delivery_unknown=False, feedback_id=None):
@@ -52,18 +49,13 @@ def failure(exc, *, registration=False, ticket=None, delivery_unknown=False, fee
         number, code = 999, "electricity_error"
         wording = str(exc) if isinstance(exc, ec.ElectricityError) else "电费查询失败，请联系管理员。"
 
-    feedback = feedback_id or _feedback_id(number)
-    frame = sys._getframe(1)
-    sites = []
-    tb = exc.__traceback__
-    while tb:
-        current = tb.tb_frame
-        file = Path(current.f_code.co_filename)
-        if file.is_relative_to(ROOT):
-            sites.append((file, current.f_code.co_name, tb.tb_lineno))
-        tb = tb.tb_next
+    feedback = feedback_id or reply_feedback_id(number)
+    sites = [(Path(frame.f_code.co_filename), frame.f_code.co_name, line)
+             for frame, line in walk_tb(exc.__traceback__)
+             if Path(frame.f_code.co_filename).is_relative_to(ROOT)]
     if not sites:
-        sites.append((Path(frame.f_code.co_filename), frame.f_code.co_name, frame.f_lineno))
+        caller = sys._getframe(1)
+        sites.append((Path(caller.f_code.co_filename), caller.f_code.co_name, caller.f_lineno))
     file, _, _ = sites[-1]
     location = " > ".join(f"{p.name}.{name}:{line}" for p, name, line in sites)
     # Only fixed application messages and exception metadata. Never print exception args from I/O.

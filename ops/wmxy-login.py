@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx  # noqa: E402
 from campus_core.atomic_io import atomic_write_json, file_transaction  # noqa: E402
 from campus_core.electricity_client import (  # noqa: E402
-    ElectricityError, _exchange_cookie, _load_context, _save_cookies, validate_context,
+    DEVICE_FIELDS, ElectricityError, _exchange_cookie, _load_context, _save_cookies, validate_context,
 )
 from campus_core.wmxy_auth import AuthError, exchange_secret, login_password  # noqa: E402
 
@@ -56,9 +56,8 @@ def main() -> int:
                 **context, "session_id": session.session,
                 "custom_id": str(user.get("customId") or context.get("custom_id") or ""),
                 "login_token": str(user["token"]), "user_id": str(user.get("id") or ""),
-                "login_name": str(user.get("mobile") or account), "device_id": device["deviceId"],
-                "device_model": device["telephoneModel"], "device_product": device["shebeixinghao"],
-                "device_release": device["telephoneInfo"],
+                "login_name": str(user.get("mobile") or account),
+                **{field: device[key] for key, field in DEVICE_FIELDS.items()},
             }
             atomic_write_json(args.context, context)
             if not context["user_id"]:

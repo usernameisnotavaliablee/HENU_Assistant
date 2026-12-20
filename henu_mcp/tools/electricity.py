@@ -15,7 +15,6 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from campus_core import electricity_client as ec
-from campus_core.electricity_meter import MeterLookupError, parse_meter_text
 
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 QUERY_SECONDS = 20.0
@@ -24,30 +23,24 @@ _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="electricity-mcp")
 
 def context_path(env_file=ENV_FILE, *, required=True) -> Path | None:
     """运营者导入的云缴费上下文；相对路径以插件根目录为准。"""
-    value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "")
+    name = "HENU_ELECTRICITY_CONTEXT"
+    value = os.environ.get(name)
     if not value:
         try:
-            lines = env_file.read_text(encoding="utf-8").splitlines()
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                key, sep, raw = line.partition("=")
+                if sep and key.strip() == name:
+                    value = next(iter(shlex.split(raw, comments=True)), "")
         except FileNotFoundError:
-            lines = ()
+            pass
         except UnicodeError:
-            raise ec.ElectricityInputError(
-                "无法按 UTF-8 读取电费配置，请联系管理员。"
-            ) from None
-        for line in lines:
-            key, sep, raw = line.partition("=")
-            if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
-                try:
-                    value = (shlex.split(raw, comments=True) or [""])[0]
-                except ValueError:
-                    raise ec.ElectricityInputError(
-                        "电费配置 HENU_ELECTRICITY_CONTEXT 的引号不完整，请联系管理员。"
-                    ) from None
-    if value.strip():
+            raise ec.ElectricityInputError("无法按 UTF-8 读取电费配置，请联系管理员。") from None
+        except ValueError:
+            raise ec.ElectricityInputError(f"电费配置 {name} 的引号不完整，请联系管理员。") from None
+    if value and value.strip():
         return env_file.parent / Path(value.strip()).expanduser()
     if required:
         raise ec.ElectricityInputError("电费查询尚未配置，请联系管理员。")
-    return None
 
 
 async def electricity_query(
@@ -60,7 +53,7 @@ async def electricity_query(
     """
     progress = ec.MeterProgress()
     try:
-        room = parse_meter_text(address, meter=meter, floor=floor)
+        room = ec.parse_meter_text(address, meter=meter, floor=floor)
         query = partial(ec.query_saved, context_path(), room, progress=progress,
                         deadline=time.monotonic() + QUERY_SECONDS)
         future = asyncio.get_running_loop().run_in_executor(_pool, query)
@@ -69,7 +62,7 @@ async def electricity_query(
         outcomes = progress.partial(ec.ElectricityTimeout("电量查询超时。"))
         if not outcomes:
             return {"success": False, "error_code": "electricity_timeout", "msg": "电费查询超时，请稍后再试。"}
-    except (MeterLookupError, ec.ElectricityLookupError) as exc:
+    except ec.ElectricityLookupError as exc:
         return {"success": False, "error_code": "electricity_address", "msg": str(exc),
                 "candidates": [asdict(item) for item in exc.candidates]}
     except ec.ElectricityError as exc:

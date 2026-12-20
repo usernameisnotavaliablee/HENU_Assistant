@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from functools import cache, partial
 from http.cookiejar import Cookie
+from itertools import pairwise
 from pathlib import Path
 from uuid import uuid4
 from urllib.parse import parse_qsl, urlsplit
@@ -25,7 +26,7 @@ import httpx
 from .atomic_io import atomic_write_json, file_transaction
 from .wmxy_auth import AuthCredentialsError, AuthError, AuthNetworkError, AuthTimeout, login_and_refresh
 from .electricity_meter import (
-    FloorDirectory, MeterAddress, MeterLookupError, ResolvedMeter, RoomOption, _campus_key, _floor, _normalize,
+    ElectricityError, ElectricityInputError, FloorDirectory, MeterAddress, MeterLookupError, ResolvedMeter, RoomOption, _campus_key, _floor, _normalize,
     _numbered_building, exact_address, matches_area, parse_meter_text, resolve_meter_text,
     select_meters, suggest_targets,
 )
@@ -54,20 +55,8 @@ logging.getLogger("httpx").addFilter(lambda record: ORIGIN not in str(record.arg
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
-class ElectricityError(Exception):
-    pass
-
-
-class ElectricityInputError(ElectricityError):
-    pass
-
-
-class ElectricityLookupError(ElectricityInputError):
-    """查不到或多处匹配；candidates 为可直接再查的近似选项。"""
-
-    def __init__(self, message: str, candidates=()):
-        super().__init__(message)
-        self.candidates = tuple(candidates)
+# 兼容查询客户端原有异常名，地址错误无需在各入口反复包装。
+ElectricityLookupError = MeterLookupError
 
 
 class ElectricityAuthError(ElectricityError):
@@ -171,8 +160,11 @@ def _session_headers(cookie: str, referer: str) -> dict[str, str]:
         raise ElectricityInputError("缺少有效的云缴费会话。")
     if not valid(referer):
         raise ElectricityInputError("缺少云缴费页面地址。")
-    page = re.split(r"[?#]", referer, maxsplit=1)[0]
-    if re.sub(r"(?i)^https:", "https:", page) != ORIGIN + "/CloudPayment/bill/selectPayProject.do":
+    try:
+        page = urlsplit(referer)
+    except ValueError:
+        raise ElectricityInputError("云缴费页面地址无效。") from None
+    if (page.scheme, page.netloc, page.path) != ("https", urlsplit(ORIGIN).netloc, "/CloudPayment/bill/selectPayProject.do"):
         raise ElectricityInputError("云缴费页面地址不匹配。")
     return {"Cookie": cookie, "Referer": referer, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
@@ -307,47 +299,45 @@ def _level(http: httpx.Client, context: dict, optype: str, **parents: str) -> tu
 
 def _directory_meters(http, address, context):
     exact = isinstance(address, dict)
-    live = "directory" not in context
+    if exact:
+        address = exact_address(**address)
+    aliases = {} if exact else _area_aliases()
+    if "directory" in context:
+        directory = _imported_directory(context["directory"], aliases)
+        meters = resolve_meter_text(directory, address, exact=exact)
+        if context.get("session_id"):
+            _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
+        return meters
+
+    _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
+    scoped = {address.campus} if address.campus is not None else {
+        campus for campus, names in aliases.items()
+        if any(matches_area(address.place, campus, official, (alias,)) for alias, official in names.items())
+    }
+    # 候选建议复用前两级目录，不为未命中的楼栋请求楼层、房间。
+    level = cache(partial(_level, http, context))
+
+    def buildings(scope):
+        for campus in level("1"):
+            if scope and _campus_key(campus.name) not in scope:
+                continue
+            for building in level("2", areaid=campus.id):
+                names = _building_aliases(campus.name, building.name, aliases)
+                yield campus.name, building.name, names, (campus, building)
+
     floors = []
+    for campus, building in address.matching_buildings(buildings(scoped), exact=exact):
+        parents = {"areaid": campus.id, "buildid": building.id}
+        for floor in _level(http, context, "3", **parents):
+            if address.floor is None or _floor(floor.name) == address.floor:
+                rooms = _level(http, context, "4", **parents, levelid=floor.id)
+                floors.append(FloorDirectory(campus.name, building.name, floor.name, rooms))
     try:
-        if exact:
-            address = exact_address(**address)
-        aliases = {} if exact else _area_aliases()
-        if not live:
-            directory = _imported_directory(context["directory"], aliases)
-            meters = resolve_meter_text(directory, address, exact=exact)
-            if context.get("session_id"):
-                _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
-            return meters
-
-        _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
-        scoped = {address.campus} if address.campus is not None else {
-            campus for campus, names in aliases.items()
-            if any(matches_area(address.place, campus, official, (alias,)) for alias, official in names.items())
-        }
-        # 候选建议复用前两级目录，不为未命中的楼栋请求楼层、房间。
-        level = cache(partial(_level, http, context))
-
-        def buildings(scope):
-            for campus in level("1"):
-                if scope and _campus_key(campus.name) not in scope:
-                    continue
-                for building in level("2", areaid=campus.id):
-                    names = _building_aliases(campus.name, building.name, aliases)
-                    yield campus.name, building.name, names, (campus, building)
-
-        for campus, building in address.matching_buildings(buildings(scoped), exact=exact):
-            parents = {"areaid": campus.id, "buildid": building.id}
-            for floor in _level(http, context, "3", **parents):
-                if address.floor is None or _floor(floor.name) == address.floor:
-                    rooms = _level(http, context, "4", **parents, levelid=floor.id)
-                    floors.append(FloorDirectory(campus.name, building.name, floor.name, rooms))
         return select_meters(floors, address, require_pair=True, exact=exact)
     except MeterLookupError as exc:
-        candidates = exc.candidates
-        if exc.reason == "no_match" and live and not exact and not floors:
-            candidates = suggest_targets([row[:3] for row in buildings(None)], address)
-        raise ElectricityLookupError(str(exc), candidates) from None
+        if not floors and not exact and exc.reason == "no_match":
+            exc.candidates = suggest_targets([row[:3] for row in buildings(None)], address)
+        raise
 
 
 def _imported_directory(entries: object, aliases: dict[str, dict[str, str]]) -> tuple[FloorDirectory, ...]:
@@ -381,10 +371,7 @@ def validate_context(context: object) -> None:
 
 def _parse_address(address):
     if isinstance(address, str):
-        try:
-            return parse_meter_text(address)
-        except MeterLookupError as exc:
-            raise ElectricityLookupError(str(exc), exc.candidates) from None
+        return parse_meter_text(address)
     if isinstance(address, MeterAddress):
         return address
     if (_has_text_fields(address, ADDRESS_FIELDS) and address.keys() <= ADDRESS_FIELDS | {"meter", "floor"}
@@ -428,7 +415,7 @@ def _import_curl(text: str) -> dict:
     except ValueError:
         raise ElectricityInputError("无法解析 cURL 命令。") from None
     headers = {}
-    for flag, value in zip(args, args[1:]):
+    for flag, value in pairwise(args):
         if flag in ("-H", "--header"):
             name, _, header = value.partition(":")
             headers[name.strip().lower()] = header.strip()

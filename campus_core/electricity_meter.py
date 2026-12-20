@@ -13,11 +13,21 @@ _LONGZIHU_DORMS = tuple(f"{number}斋" for number in "一二三四五六七八")
 _LONGZIHU_DORM_ALIASES = {f"{i}斋": name for i, name in enumerate(_LONGZIHU_DORMS, 1)}
 
 
-class MeterLookupError(ValueError):
+class ElectricityError(Exception):
+    pass
+
+
+class ElectricityInputError(ElectricityError):
+    pass
+
+
+class MeterLookupError(ElectricityInputError, ValueError):
+    """目录和各查询入口共享地址错误及可供重查的候选项。"""
+
     def __init__(self, message: str, candidates: tuple["LookupCandidate", ...] = (), *,
                  reason: str = "missing"):
         super().__init__(message)
-        self.candidates = candidates
+        self.candidates = tuple(candidates)
         self.reason = reason
 
 
