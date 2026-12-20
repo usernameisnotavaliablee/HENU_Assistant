@@ -116,10 +116,8 @@ class MeterProgress:
                 params = meter.query_params(schoolcode=context["schoolcode"], pay_pro_id=context["payProId"],
                                             business_type=context["businesstype"])
                 read = partial(query_balance, http, params, cookie=_query_cookie(http, context, ROOM_STATE),
-                               referer=context["referer"])
+                               referer=context["referer"], require_quantity=True)
                 value = read() if read_meter is None else read_meter(meter.roomverify, read)
-                if value.quantity is None:
-                    raise ElectricityProtocolError("云缴费未返回该表电量。")
             except ElectricityError as exc:
                 value = exc
             if deadline is not None and time.monotonic() > deadline:
@@ -224,7 +222,7 @@ def _get_json(http, url, params, headers, *, verify_exchange=False) -> dict:
 
 
 def query_balance(
-    http: httpx.Client, room_ref: dict[str, str], *, cookie: str, referer: str
+    http: httpx.Client, room_ref: dict[str, str], *, cookie: str, referer: str, require_quantity=False
 ) -> Reading:
     if (not _has_text_fields(room_ref, ROOM_FIELDS) or room_ref.keys() != ROOM_FIELDS
             or any(not value.isprintable() or len(value) > 4096 for value in room_ref.values())):
@@ -235,6 +233,8 @@ def query_balance(
 
     quantity = data.get("quantity")
     if quantity in (None, "", "-1"):
+        if require_quantity:
+            raise ElectricityProtocolError("云缴费未返回该表电量。")
         value = None
     elif isinstance(quantity, str) and re.fullmatch(r"[+-]?\d{1,18}(?:\.\d{1,12})?", quantity, flags=re.ASCII):
         value = Decimal(quantity)

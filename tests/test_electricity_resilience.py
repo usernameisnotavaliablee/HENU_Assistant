@@ -684,3 +684,22 @@ def test_plain_read_does_not_open_a_broken_renewal_receipt(tmp_path, monkeypatch
     monkeypatch.setattr(ec, "_http_client", lambda _: httpx.Client(transport=httpx.MockTransport(school)))
     assert query_saved(path, "东苑26 638照明", auto_refresh=auto_refresh)[0]["quantity"] == 12
     assert requests.count(httpx.URL(ec.ROOM_STATE).path) == 1
+
+
+def test_missing_quantity_is_not_shared_as_a_successful_read():
+    import time
+    from functools import partial
+    from henu_plugin.electricity_queue import MeterReads
+
+    values = iter(["-1", "12"])
+    def school(request):
+        return httpx.Response(200, json={"returncode": "100", "quantity": next(values), "quantityunit": "度"})
+
+    context = {**_context(), "directory": _directory()}
+    start = time.monotonic()
+    shared = partial(MeterReads().read, "scope", start, start + 10)
+    with httpx.Client(transport=httpx.MockTransport(school)) as http:
+        with pytest.raises(ec.ElectricityProtocolError, match="未返回该表电量"):
+            query_address(http, "东苑26 638照明", context=context, read_meter=shared)
+        result = query_address(http, "东苑26638照明", context=context, read_meter=shared)
+        assert result[0]["quantity"] == 12
