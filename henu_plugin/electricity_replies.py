@@ -1,6 +1,6 @@
 """Private journal of QQ replies promised after the model's turn ends."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 import hashlib
 import json
@@ -35,9 +35,9 @@ def answer_receipt(scope, target, address, result):
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
 
-def qq_send_rejected(exc):
+def qq_rejection(exc):
     if isinstance(exc, (ConnectionRefusedError, httpx.ConnectError, httpx.ConnectTimeout)):
-        return True
+        return "temporary"
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
     elif isinstance(exc, ActionCallError):
@@ -46,8 +46,11 @@ def qq_send_rejected(exc):
         match = re.fullmatch(r"(?:ActionCallError: )*(?:ValueError: )?Failed to send private message: HTTP (\d{3})", str(exc))
         status = int(match[1]) if match else 0
     else:
-        return False
-    return status in {400, 401, 403, 404, 405, 413, 415, 422, 429}
+        return None
+    if status in {401, 429}:
+        return "temporary"
+    if status in {400, 403, 404, 405, 413, 415, 422}:
+        return "permanent"
 
 
 async def retry_journal(operation, *args):
@@ -107,37 +110,42 @@ class PendingReplies:
                 os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-        db = sqlite3.connect(self.path, timeout=0.1)
-        try:
-            with db:
-                db.execute("""CREATE TABLE IF NOT EXISTS replies (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, address TEXT NOT NULL,
-                    bot TEXT NOT NULL, sender TEXT NOT NULL, result TEXT)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS delivered (
-                    receipt TEXT PRIMARY KEY, finished INTEGER NOT NULL)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS quarantined_replies (
-                    id INTEGER PRIMARY KEY, feedback TEXT NOT NULL)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS reply_claims (
-                    receipt TEXT PRIMARY KEY, state TEXT NOT NULL, feedback TEXT,
-                    created INTEGER NOT NULL)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS reply_receipts (
-                    ticket INTEGER PRIMARY KEY, receipt TEXT NOT NULL)""")
-                db.execute("CREATE INDEX IF NOT EXISTS reply_receipts_by_receipt ON reply_receipts(receipt)")
-                db.execute("""CREATE TABLE IF NOT EXISTS reply_read_leases (
-                    ticket INTEGER PRIMARY KEY, reader TEXT NOT NULL, expires INTEGER NOT NULL)""")
+        with closing(sqlite3.connect(self.path, timeout=0.1)) as db, db:
+            if db.execute("PRAGMA user_version").fetchone() == (0,):
+                db.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE IF NOT EXISTS replies (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, address TEXT NOT NULL,
+                        bot TEXT NOT NULL, sender TEXT NOT NULL, result TEXT);
+                    CREATE TABLE IF NOT EXISTS delivered (
+                        receipt TEXT PRIMARY KEY, finished INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS quarantined_replies (
+                        id INTEGER PRIMARY KEY, feedback TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS reply_claims (
+                        receipt TEXT PRIMARY KEY, state TEXT NOT NULL, feedback TEXT, created INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS reply_receipts (
+                        ticket INTEGER PRIMARY KEY, receipt TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS reply_receipts_by_receipt ON reply_receipts(receipt);
+                    CREATE TABLE IF NOT EXISTS reply_read_leases (
+                        ticket INTEGER PRIMARY KEY, reader TEXT NOT NULL, expires INTEGER NOT NULL);
+                    PRAGMA user_version = 1;
+                    COMMIT;
+                """)
+            if not self._read_leases_have_reader(db):
+                db.execute("BEGIN IMMEDIATE")
                 if not self._read_leases_have_reader(db):
-                    db.execute("BEGIN IMMEDIATE")
-                    if not self._read_leases_have_reader(db):
-                        # Existing leases keep their expiry and can be reclaimed
-                        # after the previous Bot instance stops.
-                        db.execute("ALTER TABLE reply_read_leases ADD COLUMN reader TEXT")
-                    db.commit()
-                yield db
-        finally:
-            db.close()
+                    # Existing leases must keep their original expiry.
+                    db.execute("ALTER TABLE reply_read_leases ADD COLUMN reader TEXT")
+                db.commit()
+            yield db
 
-    def add(self, scope, address, target, reader=None):
+    def add(self, scope, address, target, reader=None, previous=None):
         with self.connect() as db:
+            # 另一实例可能已经完成本机仍在排队的旧票。
+            if previous is not None and db.execute(
+                "SELECT 1 FROM replies WHERE id=? AND result IS NULL", (previous,)
+            ).fetchone():
+                return previous
             ticket = db.execute("INSERT INTO replies(scope,address,bot,sender) VALUES (?,?,?,?)",
                                 (scope, json.dumps(asdict(address)), *target)).lastrowid
             if reader is not None:
@@ -149,10 +157,17 @@ class PendingReplies:
             db.execute("UPDATE replies SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), ticket))
 
     def claim_reads(self, tickets, reader, seconds=60):
-        """Lease an unread ticket. None means another worker already finished it."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            return {ticket: self._claim_read(db, ticket, reader, seconds) for ticket in tickets}
+        """True if leased, False if busy, None if the ticket has already been handled."""
+        if not tickets:
+            return {}
+        try:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                return {ticket: self._claim_read(db, ticket, reader, seconds) for ticket in tickets}
+        except sqlite3.OperationalError as exc:
+            if not journal_busy(exc):
+                raise
+            return dict.fromkeys(tickets, False)
 
     @staticmethod
     def _read_leases_have_reader(db):
@@ -171,31 +186,22 @@ class PendingReplies:
         with self.connect() as db:
             db.execute("DELETE FROM reply_read_leases WHERE ticket=? AND reader=?", (ticket, reader))
 
-    def claim_inline(self, receipt):
+    def claim_reply(self, ticket, receipt, result, reader=None, feedback=None, inline=False):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._prune_finished(db)
-            if self._claim_state(db, receipt) or self._has_delivery(db, receipt):
-                return False
-            db.execute("INSERT INTO reply_claims VALUES (?, 'inline', NULL, unixepoch())", (receipt,))
-            return True
-
-    def claim_reply(self, ticket, receipt, result, reader=None, feedback=None):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            route = db.execute("SELECT scope, bot, sender, address FROM replies WHERE id=?", (ticket,)).fetchone()
-            if route is None:
+            row = db.execute("""SELECT scope, bot, sender, address, link.receipt
+                FROM replies
+                LEFT JOIN reply_read_leases AS lease ON lease.ticket = replies.id
+                LEFT JOIN reply_receipts AS link ON link.ticket = replies.id
+                WHERE replies.id=? AND (lease.ticket IS NULL OR lease.reader IS ?)""", (ticket, reader)).fetchone()
+            if row is None:
                 return None
-            lease = db.execute("SELECT reader FROM reply_read_leases WHERE ticket=?", (ticket,)).fetchone()
-            if lease and lease[0] != reader:
-                return None
-            previous = db.execute("SELECT receipt FROM reply_receipts WHERE ticket=?", (ticket,)).fetchone()
+            scope, bot, sender, address, previous = row
             if previous:
-                if reader is not None and previous[0] != receipt:
+                if reader is not None and previous != receipt:
                     return None
-                receipt = previous[0]
+                receipt = previous
             elif reads := result.get("_meter_reads"):
-                scope, bot, sender, address = route
                 old_receipt = hashlib.sha256(repr((scope, (bot, sender), sorted(reads))).encode()).hexdigest()
                 # Old per-meter hashes lack the question. Reuse an old claim
                 # only when a linked ticket identifies the same request type.
@@ -208,8 +214,9 @@ class PendingReplies:
             db.execute("INSERT OR IGNORE INTO reply_receipts VALUES (?,?)", (ticket, receipt))
             db.execute("UPDATE replies SET result=? WHERE id=?", (json.dumps(result, ensure_ascii=False), ticket))
             db.execute("DELETE FROM reply_read_leases WHERE ticket=?", (ticket,))
-            state = self._claim_state(db, receipt)
-            if self._has_delivery(db, receipt) or state == "inline":
+            state = db.execute("""SELECT 'delivered' FROM delivered WHERE receipt=?
+                UNION ALL SELECT state FROM reply_claims WHERE receipt=?""", (receipt, receipt)).fetchone()
+            if inline or state in (("delivered",), ("inline",)):
                 self._clear_tickets(db, receipt)
                 return None
             if state:
@@ -231,35 +238,21 @@ class PendingReplies:
             db.execute("INSERT OR IGNORE INTO delivered VALUES (?,unixepoch())", (receipt,))
             self._clear_tickets(db, receipt)
             db.execute("DELETE FROM reply_claims WHERE receipt=?", (receipt,))
-            self._prune_finished(db)
-
-    @staticmethod
-    def _has_delivery(db, receipt):
-        return db.execute("SELECT 1 FROM delivered WHERE receipt=?", (receipt,)).fetchone() is not None
-
-    @staticmethod
-    def _claim_state(db, receipt):
-        row = db.execute("SELECT state FROM reply_claims WHERE receipt=?", (receipt,)).fetchone()
-        return row[0] if row else None
+            db.execute("DELETE FROM delivered WHERE finished < unixepoch()-86400")
+            db.execute("DELETE FROM reply_claims WHERE state='inline' AND created < unixepoch()-86400")
 
     @staticmethod
     def _clear_tickets(db, receipt):
         db.execute("DELETE FROM replies WHERE id IN (SELECT ticket FROM reply_receipts WHERE receipt=?)", (receipt,))
         db.execute("DELETE FROM reply_receipts WHERE receipt=?", (receipt,))
 
-    @staticmethod
-    def _prune_finished(db):
-        db.execute("DELETE FROM delivered WHERE finished < unixepoch()-86400")
-        db.execute("DELETE FROM reply_claims WHERE state='inline' AND created < unixepoch()-86400")
-
     def pending(self):
         if not self.path.exists():
             return []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            for (receipt,) in db.execute("SELECT receipt FROM reply_claims WHERE state='sending'").fetchall():
-                db.execute("UPDATE reply_claims SET state='uncertain', feedback=? WHERE receipt=?",
-                           (reply_feedback_id(), receipt))
+            db.create_function("new_feedback", 0, reply_feedback_id)
+            db.execute("UPDATE reply_claims SET state='uncertain', feedback=new_feedback() WHERE state='sending'")
             candidates = db.execute("""SELECT id, CAST(scope AS BLOB), CAST(address AS BLOB),
                 CAST(bot AS BLOB), CAST(sender AS BLOB), CAST(result AS BLOB) FROM replies
                 WHERE id NOT IN (SELECT id FROM quarantined_replies)

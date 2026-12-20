@@ -1,13 +1,23 @@
 """Compare real menu/tool/reply interfaces with fixed school data."""
 import asyncio
 import copy
-import pytest
 import shlex
+from contextlib import asynccontextmanager
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
+import pytest
 from langbot_plugin.api.entities.builtin.platform.message import MessageChain, Plain
 from langbot_plugin.api.entities.builtin.provider.session import Session, LauncherTypes
+
+from campus_core import electricity_client as ec
+from campus_core.atomic_io import atomic_write_json
+from campus_core.electricity_client import ElectricityLookupError, parse_meter_text, saved_scope
+from campus_core.electricity_meter import LookupCandidate
+from henu_plugin.electricity_replies import PendingReplies
+from henu_plugin.hardened_service import HardenedHenuPluginService
 
 
 @pytest.fixture
@@ -552,16 +562,24 @@ def test_runtime_restart_during_a_prepared_map_has_an_explicit_fallback(harness)
     asyncio.run(run())
 
 
+async def drain_electricity(*services):
+    while tasks := [task for service in services for task in service.electricity_queue.tasks]:
+        await asyncio.gather(*tasks)
+
+
+async def recover_replies(service, plugin, *, times=1):
+    for _ in range(times):
+        await service.recover_electricity(plugin)
+        await drain_electricity(service)
+
+
 def electricity_harness(harness, monkeypatch, tmp_path, query, workers=1):
-    from campus_core import electricity_client
-    from campus_core.atomic_io import atomic_write_json
     from henu_plugin.electricity_queue import ElectricityQueue
-    from henu_plugin.hardened_service import HardenedHenuPluginService
 
     path = tmp_path / "operator.json"
     atomic_write_json(path, {"user_id": "operator", "payProId": "project"})
     monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
-    monkeypatch.setattr(electricity_client, "query_saved", query)
+    monkeypatch.setattr(ec, "query_saved", query)
     service = HardenedHenuPluginService(tmp_path)
     service.electricity_queue = ElectricityQueue(workers=workers)
     harness.plugin.service = service
@@ -582,30 +600,49 @@ def reading(room):
              "meter": "lighting", "quantity": 12, "unit": "度"}]
 
 
-def test_queued_rooms_run_in_order_and_deliver_after_turn(harness, monkeypatch, tmp_path):
-    from threading import Event
-    from campus_core import electricity_client as ec
+@pytest.fixture
+def busy_room(harness, monkeypatch, tmp_path):
+    """Keep room 101 in the sole slot until the test has submitted its other requests."""
+    @asynccontextmanager
+    async def occupy(command="electricity 东苑26 101", *, other=None):
+        started, release = Event(), Event()
+        rooms = []
+
+        def query(path, address, **kwargs):
+            rooms.append(address.number)
+            if address.number == "101":
+                started.set()
+                assert release.wait(5)
+            elif other:
+                return other(address, **kwargs)
+            return reading(address.number)
+
+        service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+        first = asyncio.create_task(call("甲", command))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            yield first, service, call, rooms
+        finally:
+            release.set()
+            await first
+            await drain_electricity(service)
+
+    return occupy
+
+
+def test_queued_rooms_run_in_order_and_deliver_after_turn(harness, monkeypatch, tmp_path, busy_room):
     from henu_plugin.storage_adapter import PluginStorageAdapter
 
-    started, release = Event(), Event()
-    rooms = []
-    def query(path, address, **kwargs):
-        rooms.append(address.number)
-        if address.number == "101":
-            started.set()
-            assert release.wait(5)
+    def query(address, **kwargs):
         if address.number == "102":
             raise ec.ElectricityTimeout("超时")
         return reading(address.number)
 
-    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
     monkeypatch.setattr(PluginStorageAdapter, "_shared_temp_dir", tmp_path)
-    service._tool_dispatch["schedule_query"] = lambda params: week_payload()
 
     async def run():
-        first = asyncio.create_task(call("甲", "electricity 东苑26 101照明"))
-        assert await asyncio.to_thread(started.wait, 2)
-        try:
+        async with busy_room("electricity 东苑26 101照明", other=query) as (first, service, call, rooms):
+            service._tool_dispatch["schedule_query"] = lambda params: week_payload()
             second = await call("乙", "electricity 东苑26 102照明")
             third = await call("丙", "electricity 东苑26 103照明")
             duplicate = await call("丙", "electricity 东苑26栋103室照明")
@@ -615,10 +652,7 @@ def test_queued_rooms_run_in_order_and_deliver_after_turn(harness, monkeypatch, 
             schedule = await asyncio.wait_for(call("丙", "schedule week"), 1)
             assert schedule["success"] and schedule["cli"]["resolved_tool"] == "schedule_query"
             assert rooms == ["101"]
-        finally:
-            release.set()
         assert "101室" in (await first)["reply_text"]
-        await asyncio.gather(*service.electricity_queue.tasks)
         sent = harness.plugin.send_message.call_args_list
         assert rooms == ["101", "102", "103"]
         assert len(sent) == 2
@@ -631,45 +665,23 @@ def test_queued_rooms_run_in_order_and_deliver_after_turn(harness, monkeypatch, 
     asyncio.run(run())
 
 
-def test_twenty_people_share_one_read(harness, monkeypatch, tmp_path):
-    from threading import Event
-    started, release = Event(), Event()
-    def query(path, address, **kwargs):
-        started.set()
-        assert release.wait(5)
-        return reading(address.number)
-    school = Mock(side_effect=query)
-    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+def test_twenty_people_share_one_read(harness, busy_room):
     async def run():
         command = "electricity 东苑26 101照明"
-        first = asyncio.create_task(call("甲", command))
-        assert await asyncio.to_thread(started.wait, 2)
-        try:
+        async with busy_room(command) as (first, _, call, rooms):
             receipts = await asyncio.gather(*(call(str(i), command) for i in range(1, 20)))
             assert all(r["queued"] for r in receipts)
-        finally:
-            release.set()
         assert "12 度" in (await first)["reply_text"]
-        await asyncio.gather(*service.electricity_queue.tasks)
-        assert school.call_count == 1
+        assert rooms == ["101"]
         sent = harness.plugin.send_message.call_args_list
         assert sorted(c.args[2] for c in sent) == sorted(str(i) for i in range(1, 20))
         assert all("12 度" in c.args[3].root[0].text for c in sent)
     asyncio.run(run())
 
 
-def test_rejected_send_does_not_delay_another_private_reply(harness, monkeypatch, tmp_path):
-    from threading import Event
-
-    started, release = Event(), Event()
+def test_rejected_send_does_not_delay_another_private_reply(harness, busy_room):
     sends = []
     other_received = asyncio.Event()
-
-    def school(path, address, **kwargs):
-        if address.number == "101":
-            started.set()
-            assert release.wait(4)
-        return reading(address.number)
 
     async def send(bot, kind, user, text):
         sends.append(user)
@@ -679,27 +691,18 @@ def test_rejected_send_does_not_delay_another_private_reply(harness, monkeypatch
             await asyncio.wait_for(other_received.wait(), 1)
             raise ConnectionRefusedError("QQ did not accept connection")
 
-    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
-    harness.plugin.send_message.side_effect = send
-
     async def run():
-        first = asyncio.create_task(call("甲", "electricity 东苑26 101照明"))
-        assert await asyncio.to_thread(started.wait, 1)
-        try:
+        async with busy_room("electricity 东苑26 101照明") as (first, _, call, _):
+            harness.plugin.send_message.side_effect = send
             assert (await call("乙", "electricity 东苑26 102照明"))["queued"]
             assert (await call("丙", "electricity 东苑26 103照明"))["queued"]
-        finally:
-            release.set()
         assert "101室" in (await first)["reply_text"]
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
 
     asyncio.run(run())
     assert sorted(sends) == ["丙", "乙", "乙"]
 
 
 def test_timeout_keeps_slot_and_waiting_has_own_budget(harness, monkeypatch, tmp_path):
-    from threading import Event
     from henu_plugin import service as service_module
     import os
     import time
@@ -721,7 +724,7 @@ def test_timeout_keeps_slot_and_waiting_has_own_budget(harness, monkeypatch, tmp
         await asyncio.sleep(timeout + 0.05)
         harness.plugin.send_message.assert_not_awaited()
         release.set()
-        await asyncio.gather(*service.electricity_queue.tasks)
+        await drain_electricity(service)
         assert "102室" in harness.plugin.send_message.await_args.args[3].root[0].text
     asyncio.run(run())
 
@@ -737,14 +740,11 @@ def test_electricity_normal_message_reaches_model(harness, monkeypatch, tmp_path
                                                                text, kind, sender):
     from langbot_plugin.api.entities import events
 
-    from campus_core import electricity_client
     from components.event_listener.identity_capture_safe import SafeIdentityCaptureListener
-    from henu_plugin import service as service_module
-    from henu_plugin.hardened_service import HardenedHenuPluginService
 
     query = Mock(return_value=[{"campus": "示例", "building": "示例苑12栋", "room": "101",
                                "floor": "1层", "meter": "lighting", "quantity": 12, "unit": "度"}])
-    monkeypatch.setattr(electricity_client, "query_saved", query)
+    monkeypatch.setattr(ec, "query_saved", query)
     monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(tmp_path / "electricity.json"))
 
     async def run():
@@ -785,14 +785,6 @@ def test_electricity_exchange_failure_reaches_qq_and_cli_without_token_rotation(
         harness, monkeypatch, tmp_path, capsys, status, reason, failure_step):
     import io
     import sys
-
-    import httpx
-
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-    from components.event_listener.identity_capture_safe import SafeIdentityCaptureListener
-    from henu_plugin import service as service_module
-    from henu_plugin.hardened_service import HardenedHenuPluginService
 
     path = tmp_path / "electricity.json"
     saved = {
@@ -847,14 +839,16 @@ def test_electricity_exchange_failure_reaches_qq_and_cli_without_token_rotation(
         assert "synthetic-" not in text
 
 
-def test_restart_sends_saved_result_and_resumes_waiting_room(harness, monkeypatch, tmp_path):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-
+@pytest.fixture
+def reply_case(harness, monkeypatch, tmp_path):
     school = Mock(side_effect=lambda path, address, **kwargs: reading(address.number))
     service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
     path = tmp_path / "operator.json"
-    scope, journal = saved_scope(path), PendingReplies(path)
+    return service, PendingReplies(path), saved_scope(path), school
+
+
+def test_restart_sends_saved_result_and_resumes_waiting_room(harness, reply_case):
+    service, journal, scope, school = reply_case
     journal.add(scope, parse_meter_text("东苑26 101照明"), ("bot-a", "甲"))
     ticket = journal.add(scope, parse_meter_text("东苑26 102照明"), ("bot-b", "乙"))
     journal.remember(ticket, {"success": True, "reply_text": "102室，剩余 6 度"})
@@ -868,10 +862,7 @@ def test_restart_sends_saved_result_and_resumes_waiting_room(harness, monkeypatc
         sent[bot, kind, user] = chain.root[0].text
     harness.plugin.send_message.side_effect = deliver
 
-    async def run():
-        await service.recover_electricity(harness.plugin)
-        await asyncio.gather(*service.electricity_queue.tasks)
-    asyncio.run(run())
+    asyncio.run(recover_replies(service, harness.plugin))
     assert failed and school.call_count == 1 and journal.pending() == []
     assert "101室" in sent["bot-a", "person", "甲"]
     assert "6 度" in sent["bot-b", "person", "乙"]
@@ -879,8 +870,6 @@ def test_restart_sends_saved_result_and_resumes_waiting_room(harness, monkeypatc
 
 
 def test_private_choices_only_reuse_that_users_selected_room(harness, monkeypatch, tmp_path):
-    from campus_core.electricity_client import ElectricityLookupError
-    from campus_core.electricity_meter import LookupCandidate, parse_meter_text
     returned = []
     def query(path, address, **kwargs):
         returned.append(address)
@@ -901,20 +890,10 @@ def test_private_choices_only_reuse_that_users_selected_room(harness, monkeypatc
 
 
 @pytest.mark.parametrize("schedule_first", [False, True])
-def test_model_double_calls_both_tools_and_shows_both_cards(harness, monkeypatch, tmp_path, schedule_first):
+def test_model_double_calls_both_tools_and_shows_both_cards(harness, monkeypatch, tmp_path, schedule_first, meter_http_harness):
     """The assistant plays the LLM. The real QQ tools and HTTP client consume fixtures."""
-    import httpx
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-    from henu_plugin.hardened_service import HardenedHenuPluginService
     from henu_plugin.storage_adapter import PluginStorageAdapter
 
-    fixture = tmp_path / "operator.json"
-    atomic_write_json(fixture, {
-        "cookie": "SESSION=fixture", "referer": ec.ORIGIN + "/CloudPayment/bill/selectPayProject.do",
-        "schoolcode": "sample", "payProId": "sample", "businesstype": "electricity",
-        "directory": [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-                       "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]})
     school_requests = []
     def school(request):
         assert request.url.path.endswith("/getRoomState.do")
@@ -922,12 +901,8 @@ def test_model_double_calls_both_tools_and_shows_both_cards(harness, monkeypatch
         school_requests.append(meter)
         return httpx.Response(200, json={"returncode": "100", "quantityunit": "度",
                                          "quantity": {"air": "42.18", "lamp": "12.35"}[meter]})
-    client = httpx.Client
-    monkeypatch.setattr(ec, "_http_client", lambda deadline: client(transport=httpx.MockTransport(school)))
+    service, _ = meter_http_harness(school)
     monkeypatch.setattr(PluginStorageAdapter, "_shared_temp_dir", tmp_path)
-    monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(fixture))
-    service = HardenedHenuPluginService(tmp_path)
-    harness.plugin.service = service
     service._tool_dispatch["schedule_query"] = lambda p: {
         "success": True, "date": p["target_date"], "week_filter_applied": True,
         "day_schedule": [{"course": "数据结构", "period": "第1–2节"}], "reply_text": "明天有数据结构。"}
@@ -952,35 +927,20 @@ def test_model_double_calls_both_tools_and_shows_both_cards(harness, monkeypatch
     asyncio.run(run())
     assert sorted(school_requests) == ["air", "lamp"]
 
-def test_repeat_of_inline_request_creates_one_recoverable_ticket(harness, monkeypatch, tmp_path):
-    from threading import Event
-    from henu_plugin.electricity_replies import PendingReplies
-    started, release = Event(), Event()
-    def school(path, address, **kwargs):
-        started.set()
-        assert release.wait(4)
-        return reading(address.number)
-    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+
+def test_repeat_of_inline_request_creates_one_recoverable_ticket(harness, tmp_path, busy_room):
     async def run():
-        first = asyncio.create_task(call("甲", "electricity 东苑26 101照明"))
-        assert await asyncio.to_thread(started.wait, 1)
-        try:
+        async with busy_room("electricity 东苑26 101照明") as (first, _, call, _):
             duplicate = await call("甲", "electricity 东苑26 101照明")
             assert duplicate["queued"] and (await first)["queued"]
             journal = PendingReplies(tmp_path / "operator.json")
             assert len(journal.pending()) == 1
-        finally:
-            release.set()
-        await asyncio.gather(*service.electricity_queue.tasks)
         harness.plugin.send_message.assert_awaited_once()
         assert journal.pending() == []
     asyncio.run(run())
 
 
 def test_recovery_waits_for_journal_and_candidates_wait_for_qq(harness, monkeypatch, tmp_path):
-    from campus_core import electricity_client as ec
-    from henu_plugin.electricity_replies import PendingReplies
-
     service, _ = electricity_harness(harness, monkeypatch, tmp_path, Mock())
     path = tmp_path / "operator.json"
     scope, journal = ec.saved_scope(path), PendingReplies(path)
@@ -1007,16 +967,13 @@ def test_recovery_waits_for_journal_and_candidates_wait_for_qq(harness, monkeypa
             assert service.electricity_queue.tasks
         await asyncio.wait_for(first_send.wait(), 3)
         assert service.electricity_choices.get(key) == previous
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
+        await drain_electricity(service)
         assert service.electricity_choices.get(key) == new
     asyncio.run(run())
     assert not journal.pending() and journal.path.stat().st_mode & 0o777 == 0o600
 
 
 def test_select_uses_only_the_card_actually_shown(harness, monkeypatch, tmp_path):
-    from campus_core.electricity_client import ElectricityLookupError
-    from campus_core.electricity_meter import LookupCandidate
     seen = []
     def query(path, address, **kwargs):
         seen.append(address.number)
@@ -1041,90 +998,48 @@ def test_select_uses_only_the_card_actually_shown(harness, monkeypatch, tmp_path
     assert seen == ["101", "102", "101"]
 
 
-def test_equivalent_live_addresses_send_one_result_and_clear_both_tickets(harness, monkeypatch, tmp_path):
-    from threading import Event
-    from henu_plugin.electricity_replies import PendingReplies
-    started, release = Event(), Event()
+def test_equivalent_live_addresses_send_one_result_and_clear_both_tickets(harness, tmp_path, busy_room):
     meter = Mock(return_value=12)
-    def query(path, address, read_meter, **kwargs):
-        if address.number == "101":
-            started.set()
-            assert release.wait(4)
-            return reading("101")
+
+    def query(address, read_meter, **kwargs):
         assert read_meter("official-lamp", meter) == 12
         return reading("638")
-    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+
     async def run():
-        first = asyncio.create_task(call("甲", "electricity 东苑26 101"))
-        assert await asyncio.to_thread(started.wait, 2)
-        try:
+        async with busy_room(other=query) as (_, _, call, _):
             assert (await call("乙", "electricity 东苑26 638照明"))["queued"]
             assert (await call("乙", "electricity 东苑26638照明"))["queued"]
-        finally:
-            release.set()
-        await first
-        await asyncio.gather(*service.electricity_queue.tasks)
         assert PendingReplies(tmp_path / "operator.json").pending() == []
     asyncio.run(run())
     assert meter.call_count == 1
     harness.plugin.send_message.assert_awaited_once()
 
 
-def test_restart_retires_duplicate_pending_tickets(harness, monkeypatch, tmp_path):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-    query = Mock(side_effect=lambda *a, **kw: reading("101"))
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, query)
-    path = tmp_path / "operator.json"
-    book = PendingReplies(path)
+def test_restart_retires_duplicate_pending_tickets(harness, reply_case):
+    service, journal, scope, school = reply_case
     for _ in range(2):
-        book.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
-    async def run():
-        for _ in range(2):
-            await service.recover_electricity(harness.plugin)
-            await asyncio.gather(*service.electricity_queue.tasks)
-    asyncio.run(run())
+        journal.add(scope, parse_meter_text("东苑26 101"), ("bot", "甲"))
+    asyncio.run(recover_replies(service, harness.plugin, times=2))
     harness.plugin.send_message.assert_awaited_once()
-    assert query.call_count == 1 and book.pending() == []
+    assert school.call_count == 1 and journal.pending() == []
 
 
-def test_restart_sends_one_matching_saved_legacy_reading(harness, monkeypatch, tmp_path):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-    school = Mock()
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    book = PendingReplies(path)
+def test_restart_sends_one_matching_saved_legacy_reading(harness, reply_case):
+    service, journal, scope, school = reply_case
     result = {"success": True, "reply_text": "东苑26栋 638室 照明：剩余 12 度"}
     for text in ("东苑26 638照明", "东苑26638照明"):
-        book.remember(book.add(saved_scope(path), parse_meter_text(text), ("bot", "甲")), result)
-    async def run():
-        await service.recover_electricity(harness.plugin)
-        await asyncio.gather(*service.electricity_queue.tasks)
-    asyncio.run(run())
-    assert not book.pending()
+        journal.remember(journal.add(scope, parse_meter_text(text), ("bot", "甲")), result)
+    asyncio.run(recover_replies(service, harness.plugin))
+    assert not journal.pending()
     school.assert_not_called()
     harness.plugin.send_message.assert_awaited_once()
 
 
-def test_locked_queue_registration_keeps_other_chat_turns_responsive(harness, monkeypatch, tmp_path):
-    from threading import Event
-    from henu_plugin.electricity_replies import PendingReplies
-
-    started, release = Event(), Event()
-
-    def school(path, address, **kwargs):
-        started.set()
-        assert release.wait(5)
-        return reading(address.number)
-
-    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+def test_locked_queue_registration_keeps_other_chat_turns_responsive(harness, monkeypatch, tmp_path, busy_room):
     journal = PendingReplies(tmp_path / "operator.json")
 
     async def run():
-        first = asyncio.create_task(call("甲", "electricity 东苑26 101"))
-        assert await asyncio.to_thread(started.wait, 1)
-        try:
+        async with busy_room() as (_, service, call, _):
             with journal.connect() as db:
                 db.execute("BEGIN EXCLUSIVE")
                 requests = [asyncio.create_task(call(f"同学{i}", "electricity 东苑26 101")) for i in range(10)]
@@ -1132,26 +1047,20 @@ def test_locked_queue_registration_keeps_other_chat_turns_responsive(harness, mo
                 assert any(not request.done() for request in requests)
                 responses = await asyncio.gather(*requests)
                 assert all(reply.get("error_code") == "electricity_busy" and not reply.get("queued") for reply in responses)
+            with monkeypatch.context() as patch:
+                patch.setattr(service.electricity_queue, "_run", Mock(side_effect=RuntimeError("worker stopped")))
+                rejected = await call("乙", "electricity 东苑26 102")
+                assert rejected.get("error_code") == "electricity_busy" and not journal.pending()
             accepted = await call("乙", "electricity 东苑26 101")
             assert accepted["queued"]
-        finally:
-            release.set()
-        await first
-        await asyncio.gather(*service.electricity_queue.tasks)
 
     asyncio.run(run())
     assert journal.pending() == []
     harness.plugin.send_message.assert_awaited_once()
 
 
-def test_bad_saved_replies_are_quarantined_and_good_reply_still_sends(harness, monkeypatch, tmp_path, caplog):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-
-    school = Mock()
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    journal, scope = PendingReplies(path), saved_scope(path)
+def test_bad_saved_replies_are_quarantined_and_good_reply_still_sends(harness, reply_case, caplog):
+    service, journal, scope, school = reply_case
     address = parse_meter_text("东苑26 101")
     invalid_json = journal.add(scope, address, ("bot", "甲"))
     invalid_route = journal.add(scope, address, ("bot", "乙"))
@@ -1161,12 +1070,7 @@ def test_bad_saved_replies_are_quarantined_and_good_reply_still_sends(harness, m
         db.execute("UPDATE replies SET result=? WHERE id=?", ("broken-json", invalid_json))
         db.execute("UPDATE replies SET sender=? WHERE id=?", (b"\xff", invalid_route))
 
-    async def run():
-        for _ in range(2):
-            await service.recover_electricity(harness.plugin)
-            await asyncio.gather(*service.electricity_queue.tasks)
-
-    asyncio.run(run())
+    asyncio.run(recover_replies(service, harness.plugin, times=2))
     with journal.connect() as db:
         quarantine = db.execute("SELECT id, feedback FROM quarantined_replies ORDER BY id").fetchall()
         assert db.execute("SELECT id FROM replies ORDER BY id").fetchall() == [(invalid_json,), (invalid_route,)]
@@ -1179,8 +1083,6 @@ def test_bad_saved_replies_are_quarantined_and_good_reply_still_sends(harness, m
 
 
 def test_permanent_journal_failure_does_not_schedule_recovery_loop(harness, monkeypatch, tmp_path):
-    from henu_plugin.electricity_replies import PendingReplies
-
     service, _ = electricity_harness(harness, monkeypatch, tmp_path, Mock())
     journal = PendingReplies(tmp_path / "operator.json")
     journal.path.write_text("not a SQLite database", encoding="utf-8")
@@ -1195,8 +1097,6 @@ def test_permanent_journal_failure_does_not_schedule_recovery_loop(harness, monk
 
 @pytest.mark.parametrize("same_person", [False, True])
 def test_two_inline_aliases_only_show_one_shared_read_per_person(harness, monkeypatch, tmp_path, same_person):
-    from threading import Barrier
-
     admitted, meter = Barrier(2), Mock(return_value=12)
 
     def school(path, address, read_meter, **kwargs):
@@ -1227,9 +1127,6 @@ def test_two_inline_aliases_only_show_one_shared_read_per_person(harness, monkey
 
 @pytest.fixture
 def meter_http_harness(harness, monkeypatch, tmp_path):
-    import httpx
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
 
     def install(respond, workers=2):
         service, call = electricity_harness(harness, monkeypatch, tmp_path, ec.query_saved, workers=workers)
@@ -1252,9 +1149,6 @@ def meter_http_harness(harness, monkeypatch, tmp_path):
 def test_single_and_double_queries_get_full_replies_for_their_questions(
     harness, meter_http_harness, monkeypatch, workers, same_person, double_first, air_fails,
 ):
-    from threading import Event
-    import httpx
-    from campus_core import electricity_client as ec
 
     lamp_started, second_started, release_lamp, release_second = Event(), Event(), Event(), Event()
     reads = []
@@ -1303,8 +1197,7 @@ def test_single_and_double_queries_get_full_replies_for_their_questions(
             release_lamp.set()
             release_second.set()
         followup_result = await followup
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
+        await drain_electricity(service)
         immediate = [(first[0], initial_result["reply_text"]), (second[0], followup_result["reply_text"])]
         sent = [(call.args[2], call.args[3].root[0].text) for call in harness.plugin.send_message.await_args_list]
         assert len(sent) == (workers == 1)
@@ -1322,11 +1215,8 @@ def test_single_and_double_queries_get_full_replies_for_their_questions(
     assert sorted(reads) == ["air", "lamp"]
 
 
-def test_double_alias_in_the_same_round_and_a_later_equal_reading(meter_http_harness, monkeypatch):
-    from threading import Event
-    import httpx
-    from campus_core import electricity_client as ec
-
+@pytest.mark.parametrize("first_air", [74, 73, None])
+def test_double_alias_in_the_same_round_and_a_later_equal_reading(meter_http_harness, monkeypatch, first_air):
     lamp_started, repeated_air, release = Event(), Event(), Event()
     reads = []
 
@@ -1336,7 +1226,11 @@ def test_double_alias_in_the_same_round_and_a_later_equal_reading(meter_http_har
         if meter == "lamp":
             lamp_started.set()
             assert release.wait(4)
-        elif reads.count("air") == 2:
+        elif reads.count("air") == 1:
+            if first_air is None:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"returncode": "100", "quantity": str(first_air), "quantityunit": "度"})
+        else:
             repeated_air.set()
         return httpx.Response(200, json={
             "returncode": "100", "quantity": {"air": "74", "lamp": "36"}[meter], "quantityunit": "度"})
@@ -1356,11 +1250,15 @@ def test_double_alias_in_the_same_round_and_a_later_equal_reading(meter_http_har
             release.set()
         results = await asyncio.gather(first, second)
         texts = [result["reply_text"] for result in results if result["success"]]
-        assert len(texts) == 1 and "照明：剩余 36 度" in texts[0] and "空调：剩余 74 度" in texts[0]
+        assert len(texts) == (1 if first_air == 74 else 2)
+        assert all("照明：剩余 36 度" in text for text in texts)
+        assert "空调：剩余 74 度" in texts[-1]
+        if first_air != 74:
+            assert ("HTTP 503" if first_air is None else "空调：剩余 73 度") in texts[0]
         assert sorted(reads) == ["air", "air", "lamp"]
         service.electricity_queue.cooldown.clear()
         later = await call("甲", "electricity 东苑26 638")
-        assert later["success"] and later["reply_text"] == texts[0]
+        assert later["success"] and later["reply_text"] == texts[-1]
 
     asyncio.run(run())
     assert reads[-2:] == ["air", "lamp"]
@@ -1369,8 +1267,6 @@ def test_double_alias_in_the_same_round_and_a_later_equal_reading(meter_http_har
 def test_expired_query_keeps_finished_meter_and_occupies_slot_until_worker_exits(
     meter_http_harness, monkeypatch,
 ):
-    from threading import Event
-    import httpx
     from henu_plugin import service as service_module
 
     reading_lamp, release = Event(), Event()
@@ -1398,8 +1294,7 @@ def test_expired_query_keeps_finished_meter_and_occupies_slot_until_worker_exits
             assert len(service.electricity_queue.running) == 1
         finally:
             release.set()
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
+        await drain_electricity(service)
         assert not service.electricity_queue.running
 
     asyncio.run(run())
@@ -1407,14 +1302,8 @@ def test_expired_query_keeps_finished_meter_and_occupies_slot_until_worker_exits
 
 
 @pytest.mark.parametrize("air_fails", [False, True])
-def test_restart_sends_each_legacy_question_in_full(harness, monkeypatch, tmp_path, air_fails):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-
-    school = Mock()
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    journal, scope = PendingReplies(path), saved_scope(path)
+def test_restart_sends_each_legacy_question_in_full(harness, reply_case, air_fails):
+    service, journal, scope, school = reply_case
     target = ("bot", "甲")
     single = journal.add(scope, parse_meter_text("东苑26 638照明"), target)
     both = journal.add(scope, parse_meter_text("东苑26 638"), target)
@@ -1424,12 +1313,7 @@ def test_restart_sends_each_legacy_question_in_full(harness, monkeypatch, tmp_pa
                             "_meter_reads": ["old-lamp"] if air_fails else ["old-lamp", "new-air"],
                             "_meter_read_lines": {"old-lamp": 2} if air_fails else {"old-lamp": 2, "new-air": 1}})
 
-    async def run():
-        await service.recover_electricity(harness.plugin)
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
-
-    asyncio.run(run())
+    asyncio.run(recover_replies(service, harness.plugin))
     text = "\n".join(sent.args[3].root[0].text for sent in harness.plugin.send_message.await_args_list)
     assert text.count("照明：剩余 36 度") == 2
     assert text.count(air_answer) == 1
@@ -1438,18 +1322,10 @@ def test_restart_sends_each_legacy_question_in_full(harness, monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("saved_result", [None, {"_meter_reads": ["old-read-id"]}, {"_answer_id": "new-answer-id"}])
-def test_two_instances_claim_the_same_reply_once(harness, monkeypatch, tmp_path, saved_result):
-    from threading import Barrier
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-    from henu_plugin.hardened_service import HardenedHenuPluginService
-
-    school = Mock(return_value=reading("101"))
-    first, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
+def test_two_instances_claim_the_same_reply_once(harness, reply_case, monkeypatch, tmp_path, saved_result):
+    first, journal, scope, school = reply_case
     second = HardenedHenuPluginService(tmp_path)
-    path = tmp_path / "operator.json"
-    journal = PendingReplies(path)
-    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+    ticket = journal.add(scope, parse_meter_text("东苑26 101"), ("bot", "甲"))
     if saved_result:
         journal.remember(ticket, {"success": True, "reply_text": "12 度", **saved_result})
     else:
@@ -1466,8 +1342,7 @@ def test_two_instances_claim_the_same_reply_once(harness, monkeypatch, tmp_path,
 
     async def run():
         await asyncio.gather(first.recover_electricity(harness.plugin), second.recover_electricity(harness.plugin))
-        while tasks := first.electricity_queue.tasks | second.electricity_queue.tasks:
-            await asyncio.gather(*tasks)
+        await drain_electricity(first, second)
 
     asyncio.run(run())
     harness.plugin.send_message.assert_awaited_once()
@@ -1476,61 +1351,32 @@ def test_two_instances_claim_the_same_reply_once(harness, monkeypatch, tmp_path,
 
 
 @pytest.mark.parametrize("same_person", [False, True])
-def test_waiting_queue_skips_ticket_already_processed_by_another_instance(
-    harness, monkeypatch, tmp_path, same_person,
-):
-    from threading import Event
-    from henu_plugin.hardened_service import HardenedHenuPluginService
-
-    started, release = Event(), Event()
-    rooms = []
-
-    def school(path, address, **kwargs):
-        rooms.append(address.number)
-        if address.number == "101":
-            started.set()
-            assert release.wait(4)
-        return reading(address.number)
-
-    original, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+def test_waiting_queue_skips_ticket_already_processed_by_another_instance(harness, tmp_path, same_person, busy_room):
     restarted = HardenedHenuPluginService(tmp_path)
     users = ["乙", "乙" if same_person else "丙"]
 
     async def run():
-        first = asyncio.create_task(call("甲", "electricity 东苑26 101"))
-        assert await asyncio.to_thread(started.wait, 1)
-        try:
+        async with busy_room() as (first, _, call, rooms):
             responses = await asyncio.gather(*(call(user, "electricity 东苑26 102") for user in users))
             assert all(response["queued"] for response in responses)
             await restarted.recover_electricity(harness.plugin)
-            while restarted.electricity_queue.tasks:
-                await asyncio.gather(*restarted.electricity_queue.tasks)
+            await drain_electricity(restarted)
             assert rooms == ["101", "102"]
-        finally:
-            release.set()
         assert "101室" in (await first)["reply_text"]
-        while original.electricity_queue.tasks:
-            await asyncio.gather(*original.electricity_queue.tasks)
+
+        assert rooms == ["101", "102"]
 
     asyncio.run(run())
-    assert rooms == ["101", "102"]
     sent = [(call.args[2], call.args[3].root[0].text) for call in harness.plugin.send_message.await_args_list]
     assert sorted(recipient for recipient, _ in sent) == sorted(set(users))
     assert all("102室" in text for _, text in sent)
 
 
-def test_two_column_read_lease_survives_migration_and_expired_ticket_recovers(
-    harness, monkeypatch, tmp_path,
-):
+def test_two_column_read_lease_survives_migration_and_expired_ticket_recovers(harness, reply_case):
     import sqlite3
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
 
-    school = Mock(return_value=reading("102"))
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    journal = PendingReplies(path)
-    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 102"), ("bot", "甲"))
+    service, journal, scope, school = reply_case
+    ticket = journal.add(scope, parse_meter_text("东苑26 102"), ("bot", "甲"))
     with sqlite3.connect(journal.path) as db:
         db.execute("DROP TABLE reply_read_leases")
         db.execute("CREATE TABLE reply_read_leases (ticket INTEGER PRIMARY KEY, expires INTEGER NOT NULL)")
@@ -1542,27 +1388,15 @@ def test_two_column_read_lease_survives_migration_and_expired_ticket_recovers(
         assert db.execute("SELECT ticket, expires, reader FROM reply_read_leases").fetchone() == (*original_lease, None)
         db.execute("UPDATE reply_read_leases SET expires=unixepoch()-1 WHERE ticket=?", (ticket,))
 
-    async def run():
-        await service.recover_electricity(harness.plugin)
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
-
-    asyncio.run(run())
+    asyncio.run(recover_replies(service, harness.plugin))
     school.assert_called_once()
     harness.plugin.send_message.assert_awaited_once()
     assert not journal.pending()
 
 
-def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatch, tmp_path, caplog):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-    from henu_plugin.hardened_service import HardenedHenuPluginService
-
-    school = Mock()
-    first, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    journal = PendingReplies(path)
-    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, reply_case, tmp_path, caplog):
+    first, journal, scope, school = reply_case
+    ticket = journal.add(scope, parse_meter_text("东苑26 101"), ("bot", "甲"))
     journal.remember(ticket, {"success": True, "reply_text": "12 度", "_meter_reads": ["old-read-id"]})
     accepted = []
 
@@ -1575,8 +1409,7 @@ def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatc
     async def run():
         for service in (first, HardenedHenuPluginService(tmp_path)):
             await service.recover_electricity(harness.plugin)
-            while service.electricity_queue.tasks:
-                await asyncio.gather(*service.electricity_queue.tasks)
+            await drain_electricity(service)
 
     asyncio.run(run())
     assert accepted == ["甲"]
@@ -1589,15 +1422,11 @@ def test_qq_disconnect_after_acceptance_is_kept_as_uncertain(harness, monkeypatc
 
 
 @pytest.mark.parametrize("state", ["rejected", "uncertain", "delivered"])
-def test_restart_honors_a_ticket_linked_to_an_old_receipt(harness, monkeypatch, tmp_path, state):
+def test_restart_honors_a_ticket_linked_to_an_old_receipt(harness, reply_case, state):
     import hashlib
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
 
-    school = Mock()
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    journal, scope, target = PendingReplies(path), saved_scope(path), ("bot", "甲")
+    target = ("bot", "甲")
+    service, journal, scope, school = reply_case
     address = parse_meter_text("东苑26 101照明")
     ticket = journal.add(scope, address, target)
     reads = ["old-read-id"]
@@ -1610,12 +1439,7 @@ def test_restart_honors_a_ticket_linked_to_an_old_receipt(harness, monkeypatch, 
         elif state == "delivered":
             db.execute("INSERT INTO delivered VALUES (?,unixepoch())", (receipt,))
 
-    async def run():
-        await service.recover_electricity(harness.plugin)
-        while service.electricity_queue.tasks:
-            await asyncio.gather(*service.electricity_queue.tasks)
-
-    asyncio.run(run())
+    asyncio.run(recover_replies(service, harness.plugin))
     assert harness.plugin.send_message.await_count == (state == "rejected")
     assert not journal.pending()
     with journal.connect() as db:
@@ -1627,8 +1451,6 @@ def test_restart_honors_a_ticket_linked_to_an_old_receipt(harness, monkeypatch, 
 def test_unselected_official_room_list_replaces_copied_model_options(
     harness, monkeypatch, tmp_path, schedule_first, select_schedule,
 ):
-    from campus_core.electricity_client import ElectricityLookupError
-    from campus_core.electricity_meter import LookupCandidate
     from henu_plugin.storage_adapter import PluginStorageAdapter
 
     def school(path, address, **kwargs):
@@ -1680,15 +1502,9 @@ def test_unselected_official_room_list_replaces_copied_model_options(
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_interrupted_reply_claim_stays_uncertain_after_restart(harness, monkeypatch, tmp_path, legacy):
-    from campus_core.electricity_client import parse_meter_text, saved_scope
-    from henu_plugin.electricity_replies import PendingReplies
-
-    school = Mock()
-    service, _ = electricity_harness(harness, monkeypatch, tmp_path, school)
-    path = tmp_path / "operator.json"
-    journal = PendingReplies(path)
-    ticket = journal.add(saved_scope(path), parse_meter_text("东苑26 101"), ("bot", "甲"))
+def test_interrupted_reply_claim_stays_uncertain_after_restart(harness, reply_case, legacy):
+    service, journal, scope, school = reply_case
+    ticket = journal.add(scope, parse_meter_text("东苑26 101"), ("bot", "甲"))
     result = {"success": True, "reply_text": "照明：剩余 12 度"}
     receipt = f"ticket:{ticket}"
     assert journal.claim_reply(ticket, receipt, result)
@@ -1709,3 +1525,151 @@ def test_interrupted_reply_claim_stays_uncertain_after_restart(harness, monkeypa
     assert legacy or feedback == original_feedback
     harness.plugin.send_message.assert_not_awaited()
     school.assert_not_called()
+
+
+def test_live_meter_after_one_minute_reads_again(meter_http_harness, monkeypatch):
+    from henu_plugin import cache
+
+    now = 1000
+    monkeypatch.setattr(cache, "time", SimpleNamespace(time=lambda: now))
+    amounts = iter(["36", "35"])
+
+    def school(request):
+        return httpx.Response(200, json={"returncode": "100", "quantity": next(amounts), "quantityunit": "度"})
+
+    _, call = meter_http_harness(school)
+
+    async def run():
+        nonlocal now
+        command = "electricity 东苑26 638照明"
+        assert "剩余 36 度" in (await call("甲", command))["reply_text"]
+        now += 60
+        assert "剩余 35 度" in (await call("甲", command))["reply_text"]
+
+    asyncio.run(run())
+
+
+def test_inline_read_does_not_wait_for_reply_journal(meter_http_harness, tmp_path):
+    _, call = meter_http_harness(lambda request: httpx.Response(
+        200, json={"returncode": "100", "quantity": "36", "quantityunit": "度"}))
+    journal = PendingReplies(tmp_path / "operator.json")
+    with journal.connect() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        result = asyncio.run(asyncio.wait_for(call("甲", "electricity 东苑26 638照明"), 1))
+    assert "剩余 36 度" in result["reply_text"] and not journal.pending()
+
+
+def test_qq_forbidden_leaves_ticket_without_retry_loop(harness, reply_case):
+    service, journal, scope, _ = reply_case
+    ticket = journal.add(scope, parse_meter_text("东苑26 101"), ("bot", "甲"))
+    journal.remember(ticket, {"success": True, "reply_text": "照明：剩余 36 度"})
+    request = httpx.Request("POST", "https://example.invalid")
+    harness.plugin.send_message.side_effect = httpx.HTTPStatusError(
+        "forbidden", request=request, response=httpx.Response(403, request=request))
+
+    async def run():
+        await service.recover_electricity(harness.plugin)
+        await asyncio.wait_for(asyncio.gather(*service.electricity_queue.tasks), 1)
+        harness.plugin.send_message.assert_awaited_once()
+        assert [row[0] for row in journal.pending()] == [ticket]
+        harness.plugin.send_message.side_effect = None
+        await service.recover_electricity(harness.plugin)
+        await drain_electricity(service)
+        assert not journal.pending() and harness.plugin.send_message.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_shared_candidates_keep_inline_chat_metadata_out_of_queued_reply(harness, monkeypatch, tmp_path):
+    started, release = Event(), Event()
+
+    def school(*args, **kwargs):
+        started.set()
+        assert release.wait(4)
+        raise ElectricityLookupError("请选择宿舍", (LookupCandidate("示例", "东苑26", "101", "东苑26 101 --floor 1"),))
+
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, school)
+    claim = PendingReplies.claim_reply
+    inline_done = Event()
+
+    def check_reply(self, ticket, receipt, result, *args):
+        assert inline_done.wait(2)
+        assert "_electricity_choice_key" not in result and "cli" not in result
+        return claim(self, ticket, receipt, result, *args)
+
+    monkeypatch.setattr(PendingReplies, "claim_reply", check_reply)
+
+    async def run():
+        command = "electricity 东苑26 101"
+        first = asyncio.create_task(call("甲", command))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert (await call("乙", command))["queued"]
+        finally:
+            release.set()
+        assert "请选择宿舍" in (await first)["reply_text"]
+        inline_done.set()
+        await drain_electricity(service)
+        harness.plugin.send_message.assert_awaited_once()
+        assert harness.plugin.send_message.await_args.args[2] == "乙"
+        assert not PendingReplies(tmp_path / "operator.json").pending()
+
+    asyncio.run(run())
+
+
+def test_duplicate_after_another_worker_finished_gets_a_new_ticket(harness, tmp_path, busy_room):
+    async def run():
+        restarted = HardenedHenuPluginService(tmp_path)
+        async with busy_room() as (_, _, call, rooms):
+            command = "electricity 东苑26 102"
+            assert (await call("乙", command))["queued"]
+            await recover_replies(restarted, harness.plugin)
+            harness.plugin.send_message.assert_awaited_once()
+            assert (await call("乙", command))["queued"]
+        assert rooms == ["101", "102", "102"]
+        assert harness.plugin.send_message.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_cancelled_private_turn_delivers_once_after_query_finishes(harness, monkeypatch, tmp_path):
+    started, release = Event(), Event()
+
+    def query(path, address, **kwargs):
+        started.set()
+        assert release.wait(3)
+        return reading(address.number)
+
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+
+    async def run():
+        turn = asyncio.create_task(call("甲", "electricity 东苑26 101"))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        finally:
+            release.set()
+        await drain_electricity(service)
+        await recover_replies(service, harness.plugin)
+        harness.plugin.send_message.assert_awaited_once()
+        _, channel, sender, message = harness.plugin.send_message.await_args.args
+        assert (channel, sender) == ("person", "甲") and "101室" in message.root[0].text
+
+    asyncio.run(run())
+
+
+def test_empty_meter_result_releases_slot_and_reports_failure(harness, monkeypatch, tmp_path):
+    def query(path, address, **kwargs):
+        return [] if address.number == "101" else reading(address.number)
+
+    service, call = electricity_harness(harness, monkeypatch, tmp_path, query)
+
+    async def run():
+        result = await asyncio.wait_for(call("甲", "electricity 东苑26 101"), 2)
+        assert not result["success"]
+        await drain_electricity(service)
+        assert (await call("甲", "electricity 东苑26 102"))["success"]
+
+    asyncio.run(run())

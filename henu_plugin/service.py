@@ -7,7 +7,7 @@ import hashlib
 import re
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,9 +17,8 @@ import mcp_server
 from campus_core import electricity_client
 from henu_mcp import runtime as henu_runtime
 from henu_mcp.tools import electricity, server_impl
-from henu_plugin.electricity_errors import failure as electricity_failure, reply_feedback_id
-from henu_plugin.electricity_queue import DeferredReply, ElectricityQueue, MeterReads
-from henu_plugin.electricity_replies import PendingReplies, answer_receipt, journal_busy, qq_send_rejected, retry_journal
+from henu_plugin.electricity_errors import failure as electricity_failure
+from henu_plugin.electricity_queue import ElectricityQueue, format_readings, query_reply
 from henu_plugin.cache import (
     ACCOUNT_CONTEXT_CACHE,
     LIBRARY_QUERY_CACHE,
@@ -27,7 +26,6 @@ from henu_plugin.cache import (
     SCHEDULE_CACHE,
     SEMINAR_QUERY_CACHE,
     SERVER_TIME_CACHE,
-    TTLCache,
     get_cache_stats,
     invalidate_account_cache,
     invalidate_schedule_cache,
@@ -56,28 +54,6 @@ from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QuizError, RainQuiz
 _RUNTIME_STATE_LOCK = threading.RLock()
 _CURRENT_IDENTITY: threading.local = threading.local()
 _ELECTRICITY_QUERY_SECONDS = electricity.QUERY_SECONDS
-
-
-def _format_electricity_outcomes(outcomes):
-    first = outcomes[0]
-    floor = _text(first.get("floor"))
-    if floor.lstrip("+-").isdigit():
-        floor = f"{floor}层"
-    location = (first["campus"], first["building"], floor, f"{first['room']}室")
-    lines = [" ".join(" ".join(part.splitlines()) for part in location if part)]
-    for item in outcomes:
-        kind = {"aircon": "空调", "lighting": "照明"}.get(item["meter"])
-        if "error" in item:
-            lines.extend((f"{kind}：{item['error']}" if kind else item["error"]).splitlines())
-            continue
-        unit = " ".join((item["unit"] or "").splitlines())
-        reading = f"剩余 {item['quantity']} {unit}".rstrip()
-        lines.append(f"{kind}：{reading}" if kind else f"{reading}（表型待确认）")
-    return {"success": any("error" not in item for item in outcomes), "reply_text": "\n".join(lines)}
-
-
-def _electricity_meter_error(exc):
-    return electricity_failure(exc)["reply_text"]
 
 
 @dataclass(frozen=True)
@@ -175,8 +151,6 @@ class HenuPluginService:
     def __init__(self, base_dir: Path):
         self.base_dir = base_dir
         self.electricity_queue = ElectricityQueue()
-        self.electricity_meter_reads = MeterReads()
-        self.electricity_choices = TTLCache(default_ttl=600)
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
 
@@ -1015,6 +989,10 @@ class HenuPluginService:
             force_refresh=_bool(params.get("force_refresh"), False),
         )
 
+    @property
+    def electricity_choices(self):
+        return self.electricity_queue.choices
+
     async def run_electricity_cli(self, spec, session, identity_hint, *, plugin, bot):
         identity = self._resolve_identity(session, identity_hint)
         if identity.launcher_type != "person":
@@ -1042,173 +1020,26 @@ class HenuPluginService:
         except Exception as exc:
             return electricity_failure(exc)
 
-        result = await self._submit_electricity(plugin, path, scope, address, target, key=key)
-        result = result.copy()
-        receipt = answer_receipt(scope, target, address, result)
-        if receipt:
-            try:
-                claimed = await retry_journal(PendingReplies(path).claim_inline, receipt)
-            except Exception as exc:
-                return electricity_failure(exc)
-            if not claimed:
-                result = {"success": False, "msg": "这次读表结果已在本私聊处理。"}
-        result.pop("_answer_id", None)
+        result = await self.electricity_queue.submit(
+            plugin, path, scope, address, _ELECTRICITY_QUERY_SECONDS, target=target, key=key)
         if result.get("candidates"):
             result["_electricity_choice_key"] = choice_key
         return self._cli_result(spec, result, redact_cli_command(spec.raw))
 
-    async def _submit_electricity(self, plugin, path, scope, address, target=None, *, key=None, recovered=()):
-        replies = PendingReplies(path)
-
-        def request(recipient, ticket):
-            async def defer(reader, *, reading=False):
-                number = ticket if ticket is not None else await asyncio.to_thread(
-                    replies.add, scope, address, recipient, reader if reading else None)
-
-                async def send(result):
-                    if "_retry_recovery" not in result:
-                        await self._deliver_electricity(plugin, path, scope, address, recipient, number, result,
-                                                        reader=reader)
-                    elif result["_retry_recovery"]:
-                        try:
-                            await retry_journal(replies.release_read, number, reader)
-                        except Exception as exc:
-                            electricity_failure(exc)
-                            return
-                        await asyncio.sleep(1)
-                        await self._submit_electricity(plugin, path, scope, address, recovered=((recipient, number),))
-
-                return DeferredReply(number, send)
-
-            return recipient, ticket, defer
-
-        admitted = time.monotonic()
-        progress = electricity_client.MeterProgress()
-        read_ids = []
-
-        def format_outcomes(outcomes):
-            result = _format_electricity_outcomes(outcomes)
-            room = tuple(outcomes[0].get(field) for field in ("campus", "building", "floor", "room"))
-            answer = self.electricity_meter_reads.answer_id((path, scope), (room, address.meter or "both"), read_ids)
-            if answer:
-                result["_answer_id"] = answer
-            return result
-
-        def query(*, deadline, reader, tickets, inline):
-            claims = {}
-            if tickets:
-                try:
-                    claims = replies.claim_reads(tickets, reader)
-                except Exception as exc:
-                    if not journal_busy(exc):
-                        raise
-                    claims = dict.fromkeys(tickets, False)
-            result = {}
-            if inline or any(claims.values()):
-                def read_meter(meter, operation):
-                    return self.electricity_meter_reads.read((path, scope), admitted, deadline, meter, operation,
-                                                             record=read_ids)
-
-                result = self._electricity_query({}, deadline=deadline, address=address, path=path,
-                                                 scope=scope, progress=progress, read_meter=read_meter,
-                                                 format_outcomes=format_outcomes)
-            result["_unclaimed_tickets"] = {number: claimed is False for number, claimed in claims.items() if not claimed}
-            return result
-
-        def on_timeout(exc):
-            outcomes = progress.partial(electricity_client.ElectricityTimeout("电量查询超时。"))
-            return format_outcomes(outcomes) if outcomes else electricity_failure(exc)
-
-        return await self.electricity_queue.submit(
-            plugin, (path, scope, key or address), [request(*item) for item in recovered or ((target, None),)],
-            query, _ELECTRICITY_QUERY_SECONDS, on_timeout, recovered=bool(recovered))
-
-    async def _deliver_electricity(self, plugin, path, scope, address, target, ticket, result, *, reader=None):
-        from henu_plugin.qq_cards import card_chain
-
-        replies = PendingReplies(path)
-        receipt = answer_receipt(scope, target, address, result) or f"ticket:{ticket}"
-        feedback = reply_feedback_id()
-
-        try:
-            delay = 1
-            while claimed := await retry_journal(replies.claim_reply, ticket, receipt, result, reader, feedback):
-                message = card_chain(result.get("reply_text") or result["msg"])
-                try:
-                    await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
-                except Exception as exc:
-                    if not qq_send_rejected(exc):
-                        electricity_failure(exc, ticket=ticket, delivery_unknown=True, feedback_id=feedback)
-                        return
-                    electricity_failure(exc)
-                    await retry_journal(replies.release_unsent, claimed)
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 60)
-                else:
-                    await retry_journal(replies.finish, claimed)
-                    if result.get("candidates"):
-                        self.electricity_choices.set((target, path, scope), result["candidates"])
-                    return
-        except Exception as exc:
-            electricity_failure(exc)
-
     async def recover_electricity(self, plugin):
         try:
             path = electricity.context_path(ENV_FILE, required=False)
+            if path:
+                await self.electricity_queue.recover(plugin, path, _ELECTRICITY_QUERY_SECONDS)
         except (electricity_client.ElectricityInputError, OSError, RuntimeError) as exc:
             electricity_failure(exc)
-            return
-        if path is None:
-            return
-        journal = PendingReplies(path)
-        try:
-            rows = await asyncio.to_thread(journal.pending)
-        except Exception as exc:
-            electricity_failure(exc, registration=True)
-            if journal_busy(exc):
-                self.electricity_queue.start(plugin, self._retry_electricity_recovery(plugin, path, journal))
-            return
-        await self._resume_electricity_replies(plugin, path, rows)
 
-    async def _retry_electricity_recovery(self, plugin, path, journal):
-        await asyncio.sleep(1)
+    def _electricity_query(self, params):
         try:
-            rows = await retry_journal(journal.pending)
-        except Exception as exc:
-            electricity_failure(exc, registration=True)
-            return
-        await self._resume_electricity_replies(plugin, path, rows)
-
-    async def _resume_electricity_replies(self, plugin, path, rows):
-        unread = {}
-        for ticket, scope, address, target, result in rows:
-            if result is None:
-                unread.setdefault((scope, address), []).append((target, ticket))
-            else:
-                self.electricity_queue.start(plugin, self._deliver_electricity(
-                    plugin, path, scope, address, target, ticket, result))
-        for (scope, address), recipients in unread.items():
-            await self._submit_electricity(plugin, path, scope, address, recovered=recipients)
-
-    def _electricity_query(self, params, *, deadline=None, address=None, path=None, scope=None, progress=None,
-                           read_meter=None, format_outcomes=_format_electricity_outcomes):
-        try:
-            outcomes = electricity_client.query_saved(
-                path or electricity.context_path(ENV_FILE), address or _text(params.get("text")),
-                deadline=deadline, expected_scope=scope, progress=progress, read_meter=read_meter,
-                on_meter_error=_electricity_meter_error)
-        except electricity_client.ElectricityLookupError as exc:
-            lines = [str(exc)]
-            lines.extend(f"{i}. 电费 {item.command_text}" for i, item in enumerate(exc.candidates, 1))
-            if exc.candidates:
-                lines.append("回复编号，或复制一条电费命令重查。")
-            return {
-                "success": False, "msg": str(exc), "reply_text": "\n".join(lines),
-                "candidates": [asdict(item) for item in exc.candidates],
-            }
-        except (electricity_client.ElectricityError, OSError) as exc:
+            result = query_reply(electricity.context_path(ENV_FILE), _text(params.get("text")))
+            return format_readings(result) if isinstance(result, list) else result
+        except (electricity_client.ElectricityError, OSError, RuntimeError) as exc:
             return electricity_failure(exc)
-        return format_outcomes(outcomes)
 
     def _yuketang_config_path(self) -> Path:
         paths = get_current_user_paths()

@@ -1,34 +1,64 @@
-"""FIFO electricity work and private replies on the plugin's event loop."""
+"""QQ 私聊电费队列。每个任务有一个同步收件人和任意多张待回信票据。"""
 import asyncio
-from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
-from functools import partial
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from functools import partial
 from threading import Lock
 from uuid import uuid4
 
-from campus_core.electricity_client import ElectricityTimeout
-
+from campus_core import electricity_client as ec
 from henu_plugin.background import create_background_task
 from henu_plugin.cache import TTLCache
-from henu_plugin.electricity_errors import failure
+from henu_plugin.electricity_errors import failure, reply_feedback_id
+from henu_plugin.electricity_replies import PendingReplies, answer_receipt, journal_busy, qq_rejection, retry_journal
+
+
+def format_readings(outcomes):
+    if not outcomes:
+        raise ec.ElectricityProtocolError("未收到电表读数。")
+    first = outcomes[0]
+    floor = str(first.get("floor") or "").strip()
+    if floor.lstrip("+-").isdigit():
+        floor = f"{floor}层"
+    location = (first["campus"], first["building"], floor, f"{first['room']}室")
+    lines = [" ".join(" ".join(part.splitlines()) for part in location if part)]
+    for item in outcomes:
+        kind = {"aircon": "空调", "lighting": "照明"}.get(item["meter"])
+        if "error" in item:
+            lines.extend((f"{kind}：{item['error']}" if kind else item["error"]).splitlines())
+            continue
+        unit = " ".join((item["unit"] or "").splitlines())
+        reading = f"剩余 {item['quantity']} {unit}".rstrip()
+        lines.append(f"{kind}：{reading}" if kind else f"{reading}（表型待确认）")
+    return {"success": any("error" not in item for item in outcomes), "reply_text": "\n".join(lines)}
+
+
+def query_reply(path, address, **options):
+    try:
+        return ec.query_saved(path, address, on_meter_error=lambda exc: failure(exc)["reply_text"], **options)
+    except ec.ElectricityLookupError as exc:
+        lines = [str(exc)]
+        lines.extend(f"{i}. 电费 {item.command_text}" for i, item in enumerate(exc.candidates, 1))
+        if exc.candidates:
+            lines.append("回复编号，或复制一条电费命令重查。")
+        return {"success": False, "msg": str(exc), "reply_text": "\n".join(lines),
+                "candidates": [asdict(item) for item in exc.candidates]}
+    except (ec.ElectricityError, OSError) as exc:
+        return failure(exc)
 
 
 @dataclass(eq=False)
 class Job:
     key: tuple
-    start: asyncio.Event
-    result: asyncio.Future
-    recipients: dict = field(default_factory=dict)
+    address: ec.MeterAddress
+    timeout: float
+    finished: bool = False
+    result: asyncio.Future = field(default_factory=asyncio.Future)
     reader: str = field(default_factory=lambda: uuid4().hex)
-
-
-@dataclass(frozen=True)
-class DeferredReply:
-    ticket: int
-    send: Callable[[dict], Awaitable[None]]
+    admitted: float = field(default_factory=time.monotonic)
+    inline: tuple | None = None
+    tickets: dict = field(default_factory=dict)
 
 
 class ElectricityQueue:
@@ -36,12 +66,12 @@ class ElectricityQueue:
         self.workers = workers
         self.capacity = capacity
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="electricity")
-        self.waiting = deque()
-        self.running = set()
-        self.jobs = {}
+        self.jobs = []
         self.tasks = set()
-        self.admissions = asyncio.Lock()
+        self.changed = asyncio.Condition()
         self.cooldown = TTLCache(default_ttl=10)
+        self.choices = TTLCache(default_ttl=600)
+        self.reads = MeterReads()
 
     def start(self, plugin, coroutine):
         task = create_background_task(plugin, coroutine)
@@ -49,196 +79,279 @@ class ElectricityQueue:
         task.add_done_callback(self.tasks.discard)
         return task
 
-    def _advance(self):
-        while self.waiting and len(self.running) < self.workers:
-            job = self.waiting.popleft()
-            self.running.add(job)
-            job.start.set()
+    @property
+    def running(self):
+        return self.jobs[:self.workers]
 
-    def _receipt(self, job):
-        if job in self.running:
-            text = "这笔电费正在查，查到后会回到本私聊。"
-            ahead = 0
-        else:
-            ahead = len(self.running) + self.waiting.index(job)
-            text = f"已排队，前面还有 {ahead} 笔查询。查到后我会发给你。"
-        return {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
-
-    async def submit(self, plugin, key, requests, query, timeout, on_timeout, *, recovered=False):
+    async def submit(self, plugin, path, scope, address, timeout, *, target=None, key=None, recovered=()):
+        job = Job((path, scope, key or address), address, timeout)
         try:
-            admission = self.start(plugin, self._admit(plugin, key, requests, query, timeout, on_timeout, recovered))
+            self.start(plugin, self._run(plugin, job, target, recovered))
+            # 当前对话会写入私聊卡片和候选元数据，不能修改待回信的内容。
+            return (await asyncio.shield(job.result)).copy()
+        except asyncio.CancelledError:
+            if target:
+                self.start(plugin, self._recover_cancelled(plugin, job, target))
+            raise
         except Exception as exc:
             return failure(exc, registration=True)
+
+    async def _defer(self, job, target):
+        path, scope, _ = job.key
+        previous = next((n for n, recipient in job.tickets.items() if recipient == target), None)
+        ticket = await asyncio.to_thread(PendingReplies(path).add, scope, job.address, target,
+                                         job.reader if job in self.running else None, previous)
+        job.tickets.pop(previous, None)
+        job.tickets[ticket] = target
+        return ticket
+
+    async def _recover_cancelled(self, plugin, job, target):
         try:
-            job, receipt = await asyncio.shield(admission)
-            if receipt is not None:
-                return receipt
-            return await asyncio.shield(job.result)
-        except asyncio.CancelledError:
-            if not recovered:
-                self.start(plugin, self._recover_cancelled(admission, *requests[0]))
-            raise
-
-    async def _admit(self, plugin, key, requests, query, timeout, on_timeout, recovered):
-        async with self.admissions:
-            return await self._register(plugin, key, requests, query, timeout, on_timeout, recovered)
-
-    async def _defer_recipients(self, job, requests):
-        for target, ticket, defer in requests:
-            route = target, ticket
-            if job.recipients.get(route) is None:
-                was_inline = route in job.recipients
-                job.recipients[route] = await defer(job.reader, reading=job in self.running)
-                if was_inline and not job.result.done():
-                    # Both turns get a receipt and the durable ticket sends the reading.
-                    job.result.set_result(self._receipt(job))
-
-    async def _register(self, plugin, key, requests, query, timeout, on_timeout, recovered):
-        job = self.jobs.get(key)
-        if job is not None:
-            try:
-                await self._defer_recipients(job, requests)
-            except Exception as exc:
-                return None, failure(exc, registration=True)
-            return None, self._receipt(job)
-        target, ticket, _ = requests[0]
-        if not recovered and self.cooldown.get((key, target)):
-            return None, {"success": False, "msg": "这块表刚查过，请 10 秒后再试。"}
-        if not recovered and len(self.running) >= self.workers and len(self.waiting) >= self.capacity:
-            return None, failure(RuntimeError("queue full"), registration=True)
-
-        loop = asyncio.get_running_loop()
-        inline = not recovered and len(self.running) < self.workers and not self.waiting
-        job = Job(key, asyncio.Event(), loop.create_future())
-        try:
-            task = self.start(plugin, self._run(job, query, timeout, on_timeout))
-            try:
-                if inline:
-                    job.recipients[target, ticket] = None
-                else:
-                    await self._defer_recipients(job, requests)
-            except BaseException:
-                task.cancel()
-                raise
+            async with self.changed:
+                if job.inline != target:
+                    return
+                ticket = await self._defer(job, target)
+                job.inline = None
+                if not job.finished:
+                    return
+            path, scope, _ = job.key
+            await self._deliver(plugin, path, scope, job.address, target, ticket, job.result.result(), reader=job.reader)
         except Exception as exc:
-            return None, failure(exc, registration=True)
-        self.jobs[key] = job
-        self.waiting.append(job)
-        self._advance()
-        if not inline:
-            return None, self._receipt(job)
-        return job, None
+            failure(exc, registration=True)
 
-    async def _recover_cancelled(self, admission, target, ticket, defer):
-        job, _ = await admission
-        if job is None:
-            return
-        async with self.admissions:
-            if job.recipients.get((target, ticket)) is not None:
-                return
+    async def _register(self, request, target, recovered):
+        job = next((j for j in self.jobs if j.key == request.key and not j.finished), request)
+        if job is request and not recovered:
+            if self.cooldown.get((job.key, target)):
+                job.result.set_result({"success": False, "msg": "这块表刚查过，请 10 秒后再试。"})
+                return False
+            if len(self.jobs) >= self.workers + self.capacity:
+                raise RuntimeError("queue full")
+            if len(self.jobs) < self.workers:
+                job.inline = target
+                return True
+
+        if recovered:
+            job.tickets.update((ticket, recipient) for recipient, ticket in recovered)
+        else:
+            await self._defer(job, target)
+        ahead = len(self.jobs) if job is request else self.jobs.index(job)
+        if ahead < self.workers:
+            ahead = 0
+        text = (f"已排队，前面还有 {ahead} 笔查询。查到后我会发给你。" if ahead
+                else "这笔电费正在查，查到后会回到本私聊。")
+        receipt = {"success": True, "queued": True, "ahead": ahead, "reply_text": text}
+        request.result.set_result(receipt)
+        if target and target == job.inline:
+            job.inline = None
+            job.result.set_result(receipt)
+        return job is request
+
+    async def _run(self, plugin, job, target, recovered):
+        async with self.changed:
             try:
-                deliver = await defer(job.reader, reading=job in self.running)
+                if not await self._register(job, target, recovered):
+                    return
             except Exception as exc:
-                failure(exc, registration=True)
+                job.result.set_result(failure(exc, registration=True))
                 return
-            if not job.result.done():
-                job.recipients[target, ticket] = deliver
-                return
-        await deliver.send(job.result.result())
+            self.jobs.append(job)
+            await self.changed.wait_for(lambda: job in self.running)
+            tickets = list(job.tickets)
+            inline = job.inline
 
-    async def _run(self, job, query, timeout, on_timeout):
-        await job.start.wait()
-        future = None
+        path, scope, _ = job.key
+        journal = PendingReplies(path)
+        progress = ec.MeterProgress()
+        reads, claims = [], {}
+        future = result = None
         try:
-            async with self.admissions:
-                tickets = [reply.ticket for reply in job.recipients.values() if reply is not None]
-                inline = any(reply is None for reply in job.recipients.values())
-            deadline = time.monotonic() + timeout
-            future = asyncio.get_running_loop().run_in_executor(
-                self.pool, partial(query, deadline=deadline, reader=job.reader, tickets=tickets, inline=inline))
-            result = await asyncio.wait_for(asyncio.shield(future), timeout)
+            if tickets:
+                claims = await asyncio.to_thread(journal.claim_reads, tickets, job.reader)
+            if inline or any(claims.values()):
+                deadline = time.monotonic() + job.timeout
+                read = partial(self.reads.read, (path, scope), job.admitted, deadline, record=reads)
+                query = partial(query_reply, path, job.address, progress=progress, expected_scope=scope,
+                                read_meter=read, deadline=deadline)
+                future = asyncio.get_running_loop().run_in_executor(self.pool, query)
+                result = await asyncio.wait_for(asyncio.shield(future), job.timeout)
         except TimeoutError as exc:
-            result = on_timeout(exc)
+            result = progress.partial(ec.ElectricityTimeout("电量查询超时。")) or failure(exc)
         except Exception as exc:
             result = failure(exc)
-        async with self.admissions:
-            del self.jobs[job.key]
-            unclaimed = result.pop("_unclaimed_tickets", {})
-            if result.get("success"):
-                result.setdefault("_answer_id", job.reader)
-            for target, _ in job.recipients:
-                if result.get("success"):
-                    self.cooldown.set((job.key, target), True)
-            if not job.result.done():
-                job.result.set_result(result)
-            sends = asyncio.gather(*(reply.send(
-                {"_retry_recovery": unclaimed.get(reply.ticket, True)}
-                if reply.ticket in unclaimed or not result else result
-            ) for reply in job.recipients.values() if reply is not None))
+
+        async with self.changed:
+            job.finished = True
+            sends = self._dispatch(plugin, job, result, reads, claims)
         try:
-            # A timed-out network thread still occupies its slot until it really exits.
+            # 超时只结束等待。后台请求真正结束后才能把并发名额交给下一单。
             if future is not None:
                 await asyncio.gather(future, return_exceptions=True)
         finally:
-            self.running.remove(job)
-            self._advance()
+            async with self.changed:
+                self.jobs.remove(job)
+                self.changed.notify_all()
         await sends
 
+    def _dispatch(self, plugin, job, result, reads, claims):
+        path, scope, _ = job.key
+        answer = None
+        if isinstance(result, list):
+            try:
+                reply = format_readings(result)
+                answer = self.reads.answer(job.address.meter, result, reads)
+                result = reply
+            except (ec.ElectricityError, KeyError, TypeError, AttributeError) as exc:
+                result = failure(exc)
+        if result and result.get("success"):
+            for target in [job.inline, *job.tickets.values()]:
+                if target:
+                    self.cooldown.set((job.key, target), True)
+        if job.inline:
+            if answer and job.inline in answer.routes:
+                job.inline = None
+                job.result.set_result({"success": False, "msg": "这次读表结果已在本私聊处理。"})
+            else:
+                if answer:
+                    answer.routes[job.inline] = "inline"
+                job.result.set_result(result)
+
+        sends = []
+        for ticket, target in job.tickets.items():
+            claim = claims.get(ticket, True)
+            if claim is None:
+                continue
+            if not claim or not result:
+                sends.append(self._retry(plugin, job, target, ticket))
+                continue
+            inline = answer and answer.routes.setdefault(target, "queued") == "inline"
+            payload = dict(result, _answer_id=answer.id) if answer else result
+            sends.append(self._deliver(plugin, path, scope, job.address, target, ticket, payload,
+                                       reader=job.reader, inline=inline))
+        return asyncio.gather(*sends)
+
+    async def _retry(self, plugin, job, target, ticket):
+        path, scope, _ = job.key
+        try:
+            await retry_journal(PendingReplies(path).release_read, ticket, job.reader)
+        except Exception as exc:
+            failure(exc)
+            return
+        await asyncio.sleep(1)
+        await self.submit(plugin, path, scope, job.address, job.timeout, recovered=((target, ticket),))
+
+    async def recover(self, plugin, path, timeout, *, retry=False):
+        journal = PendingReplies(path)
+        try:
+            if retry:
+                await asyncio.sleep(1)
+            rows = await retry_journal(journal.pending) if retry else await asyncio.to_thread(journal.pending)
+        except Exception as exc:
+            failure(exc, registration=True)
+            if journal_busy(exc):
+                self.start(plugin, self.recover(plugin, path, timeout, retry=True))
+            return
+        unread = {}
+        for ticket, scope, address, target, result in rows:
+            if result is None:
+                unread.setdefault((scope, address), []).append((target, ticket))
+            else:
+                self.start(plugin, self._deliver(plugin, path, scope, address, target, ticket, result))
+        for (scope, address), recipients in unread.items():
+            await self.submit(plugin, path, scope, address, timeout, recovered=recipients)
+
+    async def _deliver(self, plugin, path, scope, address, target, ticket, result, *, reader=None, inline=False):
+        from henu_plugin.qq_cards import card_chain
+
+        replies = PendingReplies(path)
+        receipt = answer_receipt(scope, target, address, result) or f"ticket:{ticket}"
+        feedback = reply_feedback_id()
+
+        try:
+            delay = 1
+            while claimed := await retry_journal(replies.claim_reply, ticket, receipt, result, reader, feedback, inline):
+                message = card_chain(result.get("reply_text") or result["msg"])
+                try:
+                    await asyncio.wait_for(plugin.send_message(target[0], "person", target[1], message), 20)
+                except Exception as exc:
+                    rejection = qq_rejection(exc)
+                    if not rejection:
+                        failure(exc, ticket=ticket, delivery_unknown=True, feedback_id=feedback)
+                        return
+                    failure(exc)
+                    await retry_journal(replies.release_unsent, claimed)
+                    if rejection == "permanent":
+                        return
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 60)
+                else:
+                    await retry_journal(replies.finish, claimed)
+                    if result.get("candidates"):
+                        self.choices.set((target, path, scope), result["candidates"])
+                    return
+        except Exception as exc:
+            failure(exc)
+
+
+@dataclass
+class Answer:
+    id: str = field(default_factory=lambda: uuid4().hex)
+    routes: dict[tuple, str] = field(default_factory=dict)
+
+
+@dataclass
+class MeterRead:
+    share_until: float
+    future: Future = field(default_factory=Future)
+    answers: dict = field(default_factory=dict)
+
+
 class MeterReads:
-    """Share an official meter read with queries that were already waiting for it."""
+    """只共享查询开始后才完成的读数。"""
+
     def __init__(self):
         self.lock = Lock()
-        self.entries = OrderedDict()
-        self.answers = OrderedDict()
+        self.entries = {}
 
-    def answer_id(self, scope, question, reads):
+    def answer(self, meter, outcomes, reads):
+        # 同一次读表可以回答不同问题。单表、双表和只查到一半要分开去重。
+        room = tuple(outcomes[0].get(k) for k in ("campus", "building", "floor", "room"))
+        values = tuple((r["meter"], r.get("quantity"), r.get("unit")) for r in outcomes)
+        question = room, meter or "both", values
         with self.lock:
-            if not reads:
-                return None
-            keys = [(scope, question, read) for read in reads]
-            answer = next((self.answers[key] for key in keys if key in self.answers), None) or uuid4().hex
-            # Questions for the same room and table types share an answer when
-            # they share an actual read, even if another meter was read again.
-            for key in keys:
-                self.answers.setdefault(key, answer)
-                self.answers.move_to_end(key)
-            while len(self.answers) > 512:
-                self.answers.popitem(last=False)
+            answer = next((r.answers[question] for r in reads if question in r.answers), None) or Answer()
+            for read in reads:
+                read.answers.setdefault(question, answer)
             return answer
 
     def read(self, scope, admitted, deadline, meter, operation, *, record=None):
         key = (scope, meter)
         with self.lock:
             entry = self.entries.get(key)
-            if entry is not None and (entry[1] is None or entry[1] >= admitted):
-                future, _, receipt = entry
-                owner = False
-            else:
-                future = Future()
-                receipt = uuid4().hex
-                self.entries[key] = (future, None, receipt)
-                self.entries.move_to_end(key)
-                owner = True
+            owner = entry is None or entry.share_until < admitted
+            if owner:
+                self.entries.pop(key, None)  # 按插入顺序淘汰旧读数。
+                self.entries[key] = entry = MeterRead(deadline)
             if record is not None:
-                record.append(receipt)
+                record.append(entry)
         if not owner:
             try:
-                return future.result(timeout=max(0, deadline - time.monotonic()))
+                return entry.future.result(timeout=max(0, deadline - time.monotonic()))
             except TimeoutError:
-                raise ElectricityTimeout("等待读表超时，请稍后再试。") from None
+                raise ec.ElectricityTimeout("等待读表超时，请稍后再试。") from None
         try:
             result = operation()
         except Exception as exc:
             with self.lock:
-                self.entries.pop(key, None)
-                future.set_exception(exc)
+                if self.entries.get(key) is entry:
+                    del self.entries[key]
+                entry.future.set_exception(exc)
             raise
         with self.lock:
-            self.entries[key] = (future, time.monotonic(), receipt)
-            future.set_result(result)
+            entry.share_until = min(deadline, time.monotonic())
+            entry.future.set_result(result)
             if len(self.entries) > 256:
-                for previous, (_, finished, _) in self.entries.items():
-                    if finished is not None:
-                        del self.entries[previous]
-                        break
+                oldest = next((k for k, v in self.entries.items() if v.future.done()), None)
+                if oldest is not None:
+                    del self.entries[oldest]
         return result
