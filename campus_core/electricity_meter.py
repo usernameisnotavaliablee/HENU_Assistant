@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
 import unicodedata
-from typing import Iterator, Literal, Sequence
+from typing import Literal, Sequence
+from collections import defaultdict
 
 
 _LONGZIHU_CAMPUS = "龙子湖"
@@ -186,46 +187,6 @@ def _similarity(place: str, names: Sequence[str]) -> float:
     return scored
 
 
-def _matching_rooms(directory: tuple[FloorDirectory, ...], address: MeterAddress) -> Iterator[tuple[FloorDirectory, str]]:
-    entries = tuple(
-        entry for entry in directory if address.matches_building(entry.campus, entry.building, entry.aliases)
-    )
-    prefixes = set()
-    if address.building_number is None:
-        buildings = dict.fromkeys((_normalize(entry.campus), _building(entry.building)) for entry in entries)
-        prefixes = address.compact_building_prefixes([building for _, building in buildings])
-    seen = set()
-    for entry in entries:
-        if address.floor is not None and _floor(entry.floor) != address.floor:
-            continue
-        building = _numbered_building(entry.building)
-        assert building is not None  # matches_building() requires a numbered building.
-        _, prefix = building
-        if prefixes and prefix not in prefixes:
-            continue
-        labels = [_room_label(item.name) for item in entry.rooms]
-        room = address.number
-        if address.building_number:
-            if room not in labels and prefix + room not in labels:
-                continue
-        else:
-            if room not in labels:
-                continue
-            if room.startswith(prefix):
-                actual = room[len(prefix):]
-                if actual in labels:
-                    if prefix + room in labels:
-                        raise MeterLookupError("官方目录无法区分实际房号与照明表编号，请核对房间。")
-                    room = actual
-                elif prefix + room not in labels:
-                    raise MeterLookupError("目录缺少同房的实际房号，无法确认这个编号的表型。")
-        key = (_normalize(entry.campus), _building(entry.building), _floor(entry.floor), room)
-        if key in seen or labels.count(room) > 1 or labels.count(prefix + room) > 1:
-            raise MeterLookupError("官方目录有重复电表项，请核对房间。")
-        seen.add(key)
-        yield entry, room
-
-
 def _candidate(campus: str, building: str, room: str, meter: str | None, floor: str | None = None) -> LookupCandidate:
     campus_label = _normalize(campus).removesuffix("校区") + "校区"
     suffix = {"lighting": "照明", "aircon": "空调", "both": "空调和照明"}.get(meter, "")
@@ -272,24 +233,18 @@ def resolve_meter_text(
 ) -> tuple[ResolvedMeter, ...]:
     if isinstance(address, str):
         address = parse_meter_text(address)
-    if address.is_longzihu_dorm:
-        return resolve_meters(directory, campus=_LONGZIHU_CAMPUS, building=address.place,
-                              room=address.number, floor=address.floor, meter=address.meter,
-                              require_pair=require_pair)
-    matches = list(_matching_rooms(directory, address))
-    if not matches:
-        raise MeterLookupError("官方目录未收录该园区的这个编号，请更新目录或核对编号。", reason="no_match")
-    if len(matches) != 1:
-        candidates = tuple(
-            _candidate(entry.campus, entry.building, room, address.meter, entry.floor)
-            for entry, room in matches[:3]
-        )
-        raise MeterLookupError("该编号匹配多个目录项，请补校区、楼栋或楼层。", candidates, reason="ambiguous")
-    entry, room = matches[0]
-    return resolve_meters(
-        (entry,), campus=entry.campus, building=entry.building,
-        floor=entry.floor, room=room, meter=address.meter, require_pair=require_pair,
-    )
+    entries = [entry for entry in directory
+               if address.matches_building(entry.campus, entry.building, entry.aliases)]
+    compact = address.building_number is None and not address.is_longzihu_dorm
+    if compact:
+        buildings = {(_normalize(e.campus), _building(e.building)) for e in entries}
+        prefixes = address.compact_building_prefixes([name for _, name in buildings])
+        if prefixes:
+            entries = [e for e in entries if _numbered_building(e.building)[1] in prefixes]
+    if address.floor is not None:
+        entries = [e for e in entries if _floor(e.floor) == address.floor]
+    return _select_meters(entries, address.number, address.meter, require_pair,
+                          compact=compact, untyped=address.is_longzihu_dorm)
 
 
 def resolve_meters(
@@ -318,51 +273,67 @@ def resolve_meters(
     ]
     if not floors:
         raise MeterLookupError("官方目录中未匹配到该校区、楼栋或楼层。", reason="no_match")
-    if campus_key == _LONGZIHU_CAMPUS and building_key in _LONGZIHU_DORMS:
-        if meter is not None:
-            raise MeterLookupError("暂无法确认龙子湖该房间的表型，去掉空调或照明选项后可查官方读数。")
-        prefix = None
-        names = {"unknown": room_number}
-    else:
-        numbered_building = _numbered_building(floors[0].building)
-        if numbered_building is None:
-            raise MeterLookupError("官方楼栋没有唯一楼号，无法按分表规则匹配。")
-        _, prefix = numbered_building
-        names = {"aircon": room_number, "lighting": prefix + room_number}
+    return _select_meters(floors, room_number, meter, require_pair, compact=False,
+                          untyped=campus_key == _LONGZIHU_CAMPUS and building_key in _LONGZIHU_DORMS)
 
-    matches = []
+
+def _select_meters(floors, number, meter, require_pair, *, compact, untyped):
+    """每层只建一次房号索引。连写编号必须有同层目录佐证才可拆成楼号和房号。"""
+    if untyped and meter is not None:
+        raise MeterLookupError("暂无法确认龙子湖该房间的表型，去掉空调或照明选项后可查官方读数。")
+    matches = {}
     for entry in floors:
-        labels = [_room_label(item.name) for item in entry.rooms]
-        if (prefix is not None and room_number in labels and room_number.startswith(prefix)
-                and room_number[len(prefix):] in labels):
-            raise MeterLookupError("该编号可能是照明表，请填写实际房号并另选表型。")
+        labels = defaultdict(list)
+        for item in entry.rooms:
+            labels[_room_label(item.name)].append(item)
+        room = number
+        names = {"unknown": room}
+        if not untyped:
+            building = _numbered_building(entry.building)
+            if building is None:
+                raise MeterLookupError("官方楼栋没有唯一楼号，无法按分表规则匹配。")
+            prefix = building[1]
+            if compact and room not in labels:
+                continue
+            if room in labels and room.startswith(prefix):
+                actual = room[len(prefix):]
+                if actual in labels:
+                    if not compact:
+                        raise MeterLookupError("该编号可能是照明表，请填写实际房号并另选表型。")
+                    if prefix + room in labels:
+                        raise MeterLookupError("官方目录无法区分实际房号与照明表编号，请核对房间。")
+                    room = actual
+                elif compact and prefix + room not in labels:
+                    raise MeterLookupError("目录缺少同房的实际房号，无法确认这个编号的表型。")
+            names = {"aircon": room, "lighting": prefix + room}
+
         options = {}
-        for kind, number in names.items():
-            records = [item for item, label in zip(entry.rooms, labels) if label == number]
-            if len(records) > 1:
+        for kind, name in names.items():
+            if name not in labels:
+                continue
+            if len(labels[name]) != 1:
                 raise MeterLookupError("官方目录有重复电表项，请核对房间。")
-            if records:
-                option = records[0]
-                if not option.id.strip():
-                    raise MeterLookupError("官方目录未提供电表 ID。")
-                options[kind] = ResolvedMeter(kind, entry.campus, entry.building, entry.floor, room_number, option.name, option.id)
+            option = labels[name][0]
+            if not option.id.strip():
+                raise MeterLookupError("官方目录未提供电表 ID。")
+            options[kind] = ResolvedMeter(kind, entry.campus, entry.building, entry.floor, room, option.name, option.id)
         if options:
-            matches.append((entry, options))
+            campus = _campus_key(entry.campus)
+            key = campus, _building_key(campus, entry.building), _floor(entry.floor), room
+            if key in matches:
+                raise MeterLookupError("官方目录有重复电表项，请核对房间。")
+            matches[key] = (entry, room, options)
 
     if not matches:
-        raise MeterLookupError("官方目录里没有匹配的房间或电表。", reason="no_match")
+        raise MeterLookupError("官方目录未收录该园区的这个编号，请更新目录或核对编号。", reason="no_match")
     if len(matches) > 1:
-        if len({_floor(entry.floor) for entry, _ in matches}) != len(matches):
-            raise MeterLookupError("官方目录有重复电表项，请核对房间。")
-        candidates = tuple(
-            _candidate(entry.campus, entry.building, room_number, meter, entry.floor)
-            for entry, _ in matches[:3]
-        )
-        raise MeterLookupError("多个楼层有匹配项，请补楼层。", candidates, reason="ambiguous")
-    _, options = matches[0]
+        candidates = tuple(_candidate(e.campus, e.building, room, meter, e.floor)
+                           for e, room, _ in list(matches.values())[:3])
+        raise MeterLookupError("该编号匹配多个目录项，请补楼层、楼栋或校区。", candidates, reason="ambiguous")
+    _, _, options = next(iter(matches.values()))
     if len({item.roomverify for item in options.values()}) != len(options):
         raise MeterLookupError("空调和照明指向同一目录 ID，请核对表型。")
-    if require_pair and prefix is not None and len(options) != 2:
+    if require_pair and not untyped and len(options) != 2:
         raise MeterLookupError("目录未确认该房间为空调、照明分表，请核对表型。")
     if meter in (None, "both"):
         if meter == "both" and len(options) != 2:
