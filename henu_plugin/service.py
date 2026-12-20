@@ -1144,7 +1144,7 @@ class HenuPluginService:
             return result
 
         def on_timeout(exc):
-            outcomes = progress.partial_after_timeout(_electricity_meter_error)
+            outcomes = progress.partial(electricity_client.ElectricityTimeout("电量查询超时。"))
             return format_outcomes(outcomes) if outcomes else electricity_failure(exc)
 
         return await self.electricity_queue.submit(

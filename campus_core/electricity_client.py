@@ -102,47 +102,49 @@ class Reading:
     queried_at: str
 
 
-@dataclass(frozen=True)
-class _MeterAttempt:
-    meter: ResolvedMeter
-    reading: Reading | None = None
-    error: ElectricityError | None = None
-
-
-class _MeterAuthFailure(ElectricityAuthError):
-    def __init__(self, error: ElectricityAuthError, attempts: list[_MeterAttempt]):
-        super().__init__(str(error))
-        self.error = error
-        self.attempts = attempts
-
-
 class MeterProgress:
-    """Read results available to the caller while the network worker is still running."""
+    """每次查询只记一份按表排序的结果。工作线程写入，超时处理从快照读取。"""
 
     def __init__(self):
         self._lock = Lock()
-        self._attempts = {}
+        self.on_meter_error = str
+        self.results: dict[ResolvedMeter, Reading | ElectricityError | None] = {}
 
-    def begin(self, meters):
+    def reset(self, on_meter_error):
         with self._lock:
-            self._attempts = {meter: _MeterAttempt(meter) for meter in meters}
+            self.results = {}
+            self.on_meter_error = on_meter_error
 
-    def record(self, attempt, deadline):
-        with self._lock:
-            if deadline is None or time.monotonic() <= deadline:
-                self._attempts[attempt.meter] = attempt
+    def read(self, http, context, address, read_meter, deadline):
+        if not self.results:
+            meters = _resolve_address(http, address, context)
+            with self._lock:
+                self.results = dict.fromkeys(meters)
+        else:
+            _restore_jar(http, context)
 
-    def partial_after_timeout(self, on_meter_error):
+        for meter, previous in self.results.items():
+            if previous is not None and not isinstance(previous, ElectricityAuthError):
+                continue
+            try:
+                read = partial(_read_meter, http, context, meter, _query_cookie(http, context, ROOM_STATE))
+                value = read() if read_meter is None else read_meter(meter.roomverify, read)
+            except ElectricityError as exc:
+                value = exc
+            with self._lock:
+                if deadline is not None and time.monotonic() > deadline:
+                    value = ElectricityTimeout("电量查询超时。")
+                self.results[meter] = value
+
+    def partial(self, error):
         with self._lock:
-            attempts = list(self._attempts.values())
-        if not any(attempt.reading is not None for attempt in attempts):
+            results = self.results.copy()
+        if not any(isinstance(value, Reading) for value in results.values()):
             return []
-        return _finish_readings([
-            attempt if attempt.reading is not None or (
-                attempt.error is not None and not isinstance(attempt.error, ElectricityAuthError))
-            else _MeterAttempt(attempt.meter, error=ElectricityTimeout("电量查询超时。"))
-            for attempt in attempts
-        ], on_meter_error)
+        for meter, value in results.items():
+            if value is None or isinstance(value, ElectricityAuthError):
+                results[meter] = error
+        return _finish_readings(results, self.on_meter_error)
 
 
 def _session_headers(cookie: str, referer: str) -> dict[str, str]:
@@ -380,8 +382,15 @@ def validate_context(context: object) -> None:
 
 
 def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict,
-                  on_meter_error=str, read_meter=None, _resume_auth=False, progress=None, deadline=None) -> list[dict]:
+                  on_meter_error=str, read_meter=None, progress=None, deadline=None) -> list[dict]:
     """用官方目录定位电表，逐表返回读数或脱敏错误。"""
+    progress = progress or MeterProgress()
+    progress.reset(on_meter_error)
+    progress.read(http, context, address, read_meter, deadline)
+    return _finish_readings(progress.results, on_meter_error)
+
+
+def _resolve_address(http, address, context):
     if not isinstance(address, (str, MeterAddress)) and (
         not isinstance(address, dict)
         or not ADDRESS_FIELDS <= address.keys() <= ADDRESS_FIELDS | {"meter", "floor"}
@@ -417,60 +426,33 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
         if live and isinstance(address, MeterAddress) and exc.reason == "no_match" and not directory:
             candidates = suggest_targets(_catalog(catalog_level), address)
         raise ElectricityLookupError(str(exc), candidates) from None
-    if progress is not None:
-        progress.begin(meters)
-    attempts = [_attempt_meter(http, context, meter, read_meter, progress, deadline) for meter in meters]
-    if _resume_auth:
-        for attempt in attempts:
-            if isinstance(attempt.error, ElectricityAuthError):
-                raise _MeterAuthFailure(attempt.error, attempts)
-    return _finish_readings(attempts, on_meter_error)
+    return meters
 
 
-def _attempt_meter(http, context, meter, read_meter, progress, deadline):
+def _read_meter(http, context, meter, cookie):
     room_ref = meter.query_params(
         schoolcode=context["schoolcode"], pay_pro_id=context["payProId"], business_type=context["businesstype"],
     )
-    def read():
-        reading = query_balance(http, room_ref, cookie=cookie, referer=context["referer"])
-        if reading.quantity is None:
-            raise ElectricityProtocolError("云缴费未返回该表电量。")
-        return reading
-
-    try:
-        cookie = _query_cookie(http, context, ROOM_STATE)
-        reading = read() if read_meter is None else read_meter(meter.roomverify, read)
-    except (ElectricityAuthError, ElectricityInputError, ElectricityNetworkError,
-            ElectricityProtocolError, ElectricityAccessDenied) as exc:
-        attempt = _MeterAttempt(meter, error=exc)
-    else:
-        attempt = _MeterAttempt(meter, reading=reading)
-    if progress is not None:
-        progress.record(attempt, deadline)
-    return attempt
+    reading = query_balance(http, room_ref, cookie=cookie, referer=context["referer"])
+    if reading.quantity is None:
+        raise ElectricityProtocolError("云缴费未返回该表电量。")
+    return reading
 
 
-def _finish_readings(attempts, on_meter_error):
-    if all(attempt.error is not None for attempt in attempts):
+def _finish_readings(results, on_meter_error):
+    if all(isinstance(value, ElectricityError) for value in results.values()):
         for kind in (ElectricityAuthError, ElectricityAccessDenied):
-            for attempt in attempts:
-                if isinstance(attempt.error, kind):
-                    raise attempt.error
-        if len(attempts) == 1:
-            raise attempts[0].error
-    results = []
-    for attempt in attempts:
-        meter = attempt.meter
-        result = {
-            "campus": meter.campus, "building": meter.building, "floor": meter.floor,
-            "room": meter.room, "meter": meter.kind, "label": meter.label,
-        }
-        if attempt.error is not None:
-            result["error"] = on_meter_error(attempt.error)
-        else:
-            result.update(asdict(attempt.reading))
-        results.append(result)
-    return results
+            for error in results.values():
+                if isinstance(error, kind):
+                    raise error
+        if len(results) == 1:
+            raise next(iter(results.values()))
+    return [
+        {"campus": meter.campus, "building": meter.building, "floor": meter.floor,
+         "room": meter.room, "meter": meter.kind, "label": meter.label,
+         **({"error": on_meter_error(value)} if isinstance(value, ElectricityError) else asdict(value))}
+        for meter, value in results.items()
+    ]
 
 
 def _load_context(path: Path) -> dict:
@@ -600,12 +582,13 @@ def _http_client(deadline: float | None) -> httpx.Client:
     return httpx.Client(timeout=12, trust_env=False, event_hooks={"request": [apply_budget]})
 
 
-def _query_once(context: dict, address: dict | MeterAddress, deadline: float | None = None,
-                on_meter_error=str, read_meter=None, *, progress=None) -> tuple[list[dict], dict]:
+def _query_once(context, address, deadline, progress, read_meter):
     with _http_client(deadline) as http:
-        outcomes = query_address(http, address, context=context, on_meter_error=on_meter_error,
-                                 read_meter=read_meter, _resume_auth=True, progress=progress, deadline=deadline)
-        return outcomes, _reading_cookies(http, context)
+        progress.read(http, context, address, read_meter, deadline)
+        for value in progress.results.values():
+            if isinstance(value, ElectricityAuthError):
+                raise value
+        return _finish_readings(progress.results, progress.on_meter_error), _reading_cookies(http, context)
 
 
 def _reading_cookies(http, context):
@@ -695,17 +678,6 @@ def _renew_query_session(path, receipt_path, seen, context, error, deadline):
         return _load_context(path)
 
 
-def _retry_expired_meters(context, attempts, deadline, on_meter_error, read_meter, progress):
-    with _http_client(deadline) as http:
-        _restore_jar(http, context)
-        retried = [
-            _attempt_meter(http, context, attempt.meter, read_meter, progress, deadline)
-            if isinstance(attempt.error, ElectricityAuthError) else attempt
-            for attempt in attempts
-        ]
-        return _finish_readings(retried, on_meter_error), _reading_cookies(http, context)
-
-
 def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh: bool = True,
                 deadline: float | None = None, expected_scope: str | None = None,
                 on_meter_error=str, read_meter=None, progress: MeterProgress | None = None) -> list[dict]:
@@ -723,37 +695,27 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
         seen = _renewal_file_stamp(receipt_path) if can_refresh else None
         if expected_scope is not None and _scope(context) != expected_scope:
             raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
-    progress_arg = {"progress": progress} if progress is not None else {}
-    try:
-        outcomes, cookies = _query_once(context, address, deadline, on_meter_error, read_meter, **progress_arg)
-    except ElectricityAuthError as exc:
-        attempts = exc.attempts if isinstance(exc, _MeterAuthFailure) else None
-        if not can_refresh:
-            if attempts is not None:
-                return _finish_readings(attempts, on_meter_error)
-            raise
+    progress = progress or MeterProgress()
+    progress.reset(on_meter_error)
+    for attempt in range(2):
         try:
-            context = _renew_query_session(path, receipt_path, seen, context,
-                                           exc.error if attempts is not None else exc, deadline)
-        except (ElectricityError, OSError) as renew_error:
-            if attempts is None or not any(attempt.reading is not None for attempt in attempts):
+            outcomes, cookies = _query_once(context, address, deadline, progress, read_meter)
+            break
+        except ElectricityAuthError as exc:
+            if attempt or not can_refresh:
+                if progress.results:
+                    return _finish_readings(progress.results, on_meter_error)
                 raise
-            if isinstance(renew_error, TimeoutError):
-                renew_error = ElectricityTimeout("刷新电费登录态超时，请稍后再试。")
-            elif isinstance(renew_error, OSError):
-                renew_error = ElectricityInputError("暂时无法读写电费登录态，请联系管理员。")
-            return _finish_readings([
-                _MeterAttempt(attempt.meter, error=renew_error)
-                if isinstance(attempt.error, ElectricityAuthError) else attempt
-                for attempt in attempts
-            ], on_meter_error)
-        if attempts is not None:
-            outcomes, cookies = _retry_expired_meters(context, attempts, deadline, on_meter_error, read_meter, progress)
-        else:
             try:
-                outcomes, cookies = _query_once(context, address, deadline, on_meter_error, read_meter, **progress_arg)
-            except _MeterAuthFailure as retry_failed:
-                return _finish_readings(retry_failed.attempts, on_meter_error)
+                context = _renew_query_session(path, receipt_path, seen, context, exc, deadline)
+            except (ElectricityError, OSError) as error:
+                if isinstance(error, TimeoutError):
+                    error = ElectricityTimeout("刷新电费登录态超时，请稍后再试。")
+                elif isinstance(error, OSError):
+                    error = ElectricityInputError("暂时无法读写电费登录态，请联系管理员。")
+                if partial_results := progress.partial(error):
+                    return partial_results
+                raise
     old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
     if cookies.get("cookie") and cookies != old_cookies and any("error" not in item for item in outcomes):
         try:
@@ -893,6 +855,13 @@ def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
     return report
 
 
+def split_readings(outcomes):
+    result = {"readings": [item for item in outcomes if "error" not in item]}
+    if errors := [item for item in outcomes if "error" in item]:
+        result["errors"] = errors
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     """从标准输入读取宿舍简写、地址 JSON 或原有的低层请求。"""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -903,21 +872,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.keep_renewal and (not args.import_curl or args.refresh):
         parser.error("--keep-renewal 只用于 --import-curl")
-    if args.refresh:
-        try:
+    try:
+        if args.refresh:
             if args.context is None:
                 raise ElectricityInputError("--refresh 需要 --context。")
             report = refresh_saved(args.context)
-        except ElectricityError as exc:
-            print(exc, file=sys.stderr)
-            return 1
-        except OSError:
-            print("暂时无法读写云缴费上下文。", file=sys.stderr)
-            return 1
-        print(json.dumps(report, ensure_ascii=False))
-        return 0 if report["recognized"] else 1
-    if args.import_curl:
-        try:
+            print(json.dumps(report, ensure_ascii=False))
+            return 0 if report["recognized"] else 1
+        if args.import_curl:
             if args.context is None:
                 raise ElectricityInputError("--import-curl 需要 --context 指定保存位置。")
             context = _import_curl(sys.stdin.read())
@@ -936,29 +898,19 @@ def main(argv: list[str] | None = None) -> int:
                         previous.pop("directory", None)
                     context = {**previous, **context}
                 atomic_write_json(args.context, context)
-        except ElectricityError as exc:
-            print(exc, file=sys.stderr)
-            return 1
-        except OSError:
-            print("暂时无法读写云缴费上下文。", file=sys.stderr)
-            return 1
-        print(f"已保存云缴费登录态：{args.context}", file=sys.stderr)
-        return 0
-    try:
+            print(f"已保存云缴费登录态：{args.context}", file=sys.stderr)
+            return 0
+
         raw = sys.stdin.read().strip()
-        config = json.loads(raw)
-    except ValueError:
-        config = raw
-    try:
+        try:
+            config = json.loads(raw)
+        except ValueError:
+            config = raw
         is_address = isinstance(config, str) or (isinstance(config, dict) and bool(ADDRESS_FIELDS & config.keys()))
         if is_address:
             if args.context is None:
                 raise ElectricityInputError("地址输入需要 --context 指向含有效会话和缴费项目的私有 JSON。")
-            outcomes = query_saved(args.context, config)
-            result = {"readings": [item for item in outcomes if "error" not in item]}
-            errors = [item for item in outcomes if "error" in item]
-            if errors:
-                result["errors"] = errors
+            result = split_readings(query_saved(args.context, config))
         elif not isinstance(config, dict) or config.keys() != {"room_ref", "cookie", "referer"}:
             raise ElectricityInputError("请提供地址 JSON，或底层的 room_ref、cookie 和 referer。")
         else:
