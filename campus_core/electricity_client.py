@@ -11,14 +11,12 @@ import stat
 import sys
 import time
 import tomllib
-from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from functools import cache, partial
 from http.cookiejar import Cookie
 from pathlib import Path
-from threading import Lock
 from uuid import uuid4
 from urllib.parse import parse_qsl, urlsplit
 
@@ -27,9 +25,9 @@ import httpx
 from .atomic_io import atomic_write_json, file_transaction
 from .wmxy_auth import AuthCredentialsError, AuthError, AuthNetworkError, AuthTimeout, login_and_refresh
 from .electricity_meter import (
-    FloorDirectory, MeterAddress, MeterLookupError, ResolvedMeter, RoomOption, _building_key, _campus_key, _floor, _normalize,
-    _numbered_building,
-    matches_area, parse_meter_text, resolve_meter_text, resolve_meters, suggest_targets,
+    FloorDirectory, MeterAddress, MeterLookupError, ResolvedMeter, RoomOption, _campus_key, _floor, _normalize,
+    _numbered_building, exact_address, matches_area, parse_meter_text, resolve_meter_text,
+    select_meters, suggest_targets,
 )
 
 ORIGIN = "https://h5cloud.17wanxiao.com:18443"
@@ -40,12 +38,14 @@ ROOM_ACCESS = f"{ORIGIN}/CloudPayment/user/checkRoomCount.do"
 PAY_EXCHANGE = f"{ORIGIN}/CloudPayment/user/pay.do"
 EXCHANGE_PARAMS = {"UAinfo": "wanxiao", "systemType": "Android", "versioncode": "10589101"}
 EXCHANGE_HEADERS = {"X-Requested-With": "com.newcapec.mobile.ncp"}
-ROOM_FIELDS = {"businesstype", "payProId", "roomverify", "schoolcode"}
 ADDRESS_FIELDS = {"campus", "building", "room"}
 PROJECT_FIELDS = {"schoolcode", "payProId", "businesstype"}
+ROOM_FIELDS = PROJECT_FIELDS | {"roomverify"}
 CONTEXT_FIELDS = PROJECT_FIELDS | {"cookie", "referer"}
-RENEWAL_FIELDS = {"session_id", "custom_id", "login_token", "user_id", "login_name",
-                  "device_id", "device_model", "device_product", "device_release"}
+DEVICE_FIELDS = {"deviceId": "device_id", "telephoneModel": "device_model",
+                 "shebeixinghao": "device_product", "telephoneInfo": "device_release"}
+LOGIN_FIELDS = {"login_token", "user_id", "login_name", "device_id"}
+RENEWAL_FIELDS = {"session_id", "custom_id", *LOGIN_FIELDS, *DEVICE_FIELDS.values()}
 CONTEXT_EXTRAS = RENEWAL_FIELDS | {"directory", "cookie_jar", "operator_scope"}
 
 # httpx 的 INFO 请求日志含完整 URL，云缴费查询参数里有电表 ID，不进宿主日志。
@@ -103,88 +103,115 @@ class Reading:
 
 
 class MeterProgress:
-    """每次查询只记一份按表排序的结果。工作线程写入，超时处理从快照读取。"""
+    """每单最多两块表。只有查询线程写，换整份快照，超时方始终读到完整的上一次更新。"""
 
     def __init__(self):
-        self._lock = Lock()
-        self.on_meter_error = str
-        self.results: dict[ResolvedMeter, Reading | ElectricityError | None] = {}
+        self.reset(str)
 
-    def reset(self, on_meter_error):
-        with self._lock:
-            self.results = {}
-            self.on_meter_error = on_meter_error
+    def reset(self, on_meter_error, *, renew=False):
+        self.results: dict[ResolvedMeter, Reading | ElectricityError | None] = {}
+        self.on_meter_error = on_meter_error
+        self.renew = renew
 
     def read(self, http, context, address, read_meter, deadline):
+        validate_context(context)
+        if not context["cookie"].strip():
+            raise ElectricityExpiredError("云缴费会话已过期。")
+        _restore_jar(http, context)
         if not self.results:
-            meters = _resolve_address(http, address, context)
-            with self._lock:
-                self.results = dict.fromkeys(meters)
-        else:
-            _restore_jar(http, context)
-
+            self.results = dict.fromkeys(_directory_meters(http, address, context))
         for meter, previous in self.results.items():
             if previous is not None and not isinstance(previous, ElectricityAuthError):
                 continue
             try:
-                read = partial(_read_meter, http, context, meter, _query_cookie(http, context, ROOM_STATE))
+                params = meter.query_params(schoolcode=context["schoolcode"], pay_pro_id=context["payProId"],
+                                            business_type=context["businesstype"])
+                read = partial(query_balance, http, params, cookie=_query_cookie(http, context, ROOM_STATE),
+                               referer=context["referer"])
                 value = read() if read_meter is None else read_meter(meter.roomverify, read)
+                if value.quantity is None:
+                    raise ElectricityProtocolError("云缴费未返回该表电量。")
             except ElectricityError as exc:
                 value = exc
-            with self._lock:
-                if deadline is not None and time.monotonic() > deadline:
-                    value = ElectricityTimeout("电量查询超时。")
-                self.results[meter] = value
+            if deadline is not None and time.monotonic() > deadline:
+                value = ElectricityTimeout("电量查询超时。")
+            self.results = {**self.results, meter: value}
+        return self.partial()
 
-    def partial(self, error):
-        with self._lock:
-            results = self.results.copy()
-        if not any(isinstance(value, Reading) for value in results.values()):
-            return []
-        for meter, value in results.items():
-            if value is None or isinstance(value, ElectricityAuthError):
-                results[meter] = error
-        return _finish_readings(results, self.on_meter_error)
+    def partial(self, interrupted=None):
+        """成功、部分失败和超时都从同一份快照生成结果。"""
+        results = self.results
+        success = any(isinstance(v, Reading) for v in results.values())
+        if interrupted:
+            if not success:
+                return []
+            results = {m: interrupted if v is None or isinstance(v, ElectricityAuthError) else v
+                       for m, v in results.items()}
+        elif self.renew or not success:
+            for value in results.values():
+                if isinstance(value, ElectricityAuthError):
+                    raise value
+            if not success:
+                for error in results.values():
+                    if len(results) == 1 or isinstance(error, ElectricityAccessDenied):
+                        raise error
+        return [
+            {"campus": m.campus, "building": m.building, "floor": m.floor, "room": m.room,
+             "meter": m.kind, "label": m.label,
+             **(asdict(v) if isinstance(v, Reading) else {"error": self.on_meter_error(v)})}
+            for m, v in results.items()
+        ]
 
 
 def _session_headers(cookie: str, referer: str) -> dict[str, str]:
-    if (
-        not isinstance(cookie, str)
-        or not cookie
-        or cookie != cookie.strip()
-        or any(ord(char) < 32 or ord(char) > 126 for char in cookie)
-    ):
+    def valid(value):
+        return isinstance(value, str) and value and value.isascii() and value.isprintable() and value == value.strip()
+
+    if not valid(cookie):
         raise ElectricityInputError("缺少有效的云缴费会话。")
-    if not isinstance(referer, str):
+    if not valid(referer):
         raise ElectricityInputError("缺少云缴费页面地址。")
-    try:
-        page = urlsplit(referer)
-    except ValueError:
-        raise ElectricityInputError("云缴费页面地址无效。") from None
-    if (page.scheme, page.netloc, page.path) != (
-        "https", "h5cloud.17wanxiao.com:18443", "/CloudPayment/bill/selectPayProject.do"
-    ) or referer != referer.strip() or any(ord(char) < 32 or ord(char) > 126 for char in referer):
+    page = re.split(r"[?#]", referer, maxsplit=1)[0]
+    if re.sub(r"(?i)^https:", "https:", page) != ORIGIN + "/CloudPayment/bill/selectPayProject.do":
         raise ElectricityInputError("云缴费页面地址不匹配。")
     return {"Cookie": cookie, "Referer": referer, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
-def _get_json(http: httpx.Client, url: str, params: dict[str, str], headers: dict[str, str], *,
-              verify_exchange: bool = False) -> dict:
+_EXCHANGE_HTTP_REASONS = {
+    401: "上游身份认证未通过",
+    403: "上游拒绝本次请求",
+    429: "上游限制请求频率",
+    500: "上游服务内部故障",
+    502: "网关收到无效的后端响应",
+    503: "上游服务暂不可用",
+    504: "网关等待后端响应超时",
+}
+
+
+def _get(http, url, *, exchange=False, **kwargs):
+    """换票允许显式处理同站跳转。普通查询收到跳转时由调用方判定登录失效。"""
     try:
-        if verify_exchange:
-            response = _exchange_get(http, url, params=params, headers=headers, follow_redirects=False)
-        else:
-            response = http.get(url, params=params, headers=headers, follow_redirects=False)
-    except httpx.TimeoutException:
-        raise ElectricityTimeout("电量查询超时。") from None
+        response = http.get(url, follow_redirects=False, **kwargs)
+    except (httpx.TimeoutException, ElectricityTimeout):
+        message = "刷新电费登录态超时，未收到 HTTP 状态码，请稍后再试。" if exchange else "电量查询超时。"
+        raise ElectricityTimeout(message) from None
     except httpx.DecodingError:
-        raise ElectricityProtocolError("无法解码云缴费响应。") from None
+        message = "刷新电费登录态失败，无法解码云缴费响应，请稍后再试。" if exchange else "无法解码云缴费响应。"
+        raise ElectricityProtocolError(message) from None
     except httpx.RequestError:
-        raise ElectricityNetworkError("无法连接云缴费查询接口。") from None
+        message = "刷新电费登录态失败，无法连接云缴费换票接口，请稍后再试。" if exchange else "无法连接云缴费查询接口。"
+        raise ElectricityNetworkError(message) from None
+    if exchange and response.is_error:
+        code = response.status_code
+        reason = _EXCHANGE_HTTP_REASONS.get(code, "上游服务出错" if response.is_server_error else "上游拒绝本次请求")
+        raise ElectricityProtocolError(f"刷新电费登录态失败（HTTP {code}）。{reason}，请稍后再试。")
+    return response
+
+
+def _get_json(http, url, params, headers, *, verify_exchange=False) -> dict:
+    response = _get(http, url, params=params, headers=headers, exchange=verify_exchange)
     if verify_exchange and response.status_code != 200:
-        raise ElectricityProtocolError(
-            f"刷新电费登录态失败（HTTP {response.status_code}）。上游未返回选房验证结果，请稍后再试。"
-        )
+        raise ElectricityProtocolError(f"刷新电费登录态失败（HTTP {response.status_code}）。上游未返回选房验证结果，请稍后再试。")
     if response.status_code == 403:
         raise ElectricityAccessDenied("云缴费拒绝查询（HTTP 403）。")
     if response.status_code == 401:
@@ -207,21 +234,15 @@ def _get_json(http: httpx.Client, url: str, params: dict[str, str], headers: dic
 def query_balance(
     http: httpx.Client, room_ref: dict[str, str], *, cookie: str, referer: str
 ) -> Reading:
-    if (
-        not isinstance(room_ref, dict)
-        or set(room_ref) != ROOM_FIELDS
-        or any(
-            not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > 4096
-            for value in room_ref.values()
-        )
-    ):
+    if (not _has_text_fields(room_ref, ROOM_FIELDS) or room_ref.keys() != ROOM_FIELDS
+            or any(not value.isprintable() or len(value) > 4096 for value in room_ref.values())):
         raise ElectricityInputError("房间参数必须来自官方用电页的查询请求。")
     data = _get_json(http, ROOM_STATE, room_ref, _session_headers(cookie, referer))
     if data.get("returncode") != "100":
         raise ElectricityProtocolError("云缴费未返回查询成功状态。")
 
     quantity = data.get("quantity")
-    if quantity is None or quantity in ("", "-1"):
+    if quantity in (None, "", "-1"):
         value = None
     elif isinstance(quantity, str) and re.fullmatch(r"[+-]?\d{1,18}(?:\.\d{1,12})?", quantity, flags=re.ASCII):
         value = Decimal(quantity)
@@ -233,11 +254,7 @@ def query_balance(
 
 
 def _room_options(rows: object) -> tuple[RoomOption, ...]:
-    if not isinstance(rows, list) or any(
-        not isinstance(row, dict)
-        or any(not isinstance(row.get(key), str) or not row[key].strip() for key in ("id", "name"))
-        for row in rows
-    ):
+    if not isinstance(rows, list) or not all(_has_text_fields(row, ("id", "name")) for row in rows):
         raise ElectricityProtocolError("云缴费房间目录格式无效。")
     return tuple(RoomOption(row["id"], row["name"]) for row in rows)
 
@@ -250,10 +267,8 @@ def _area_aliases() -> dict[str, dict[str, str]]:
         raise
     except (OSError, ValueError):
         raise ElectricityInputError("无法读取园区别名数据。") from None
-    if not isinstance(aliases, dict) or any(
-        not isinstance(entries, dict) or any(not isinstance(value, str) or not value for value in entries.values())
-        for entries in aliases.values()
-    ):
+    if any(not isinstance(entries, dict) or not all(isinstance(v, str) and v for v in entries.values())
+           for entries in aliases.values()):
         raise ElectricityInputError("园区别名数据格式无效。")
     return aliases
 
@@ -290,62 +305,49 @@ def _level(http: httpx.Client, context: dict, optype: str, **parents: str) -> tu
     return _room_options(data.get("roomlist"))
 
 
-def _catalog(catalog_level: Callable[..., tuple[RoomOption, ...]]) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
-    """只拉校区与楼栋，用于失败时的近似建议。"""
-    aliases = _area_aliases()
-    rows = []
-    for campus in catalog_level("1"):
-        for building in catalog_level("2", areaid=campus.id):
-            if _numbered_building(building.name) is None:
-                continue
-            rows.append((campus.name, building.name, _building_aliases(campus.name, building.name, aliases)))
-    return tuple(rows)
+def _directory_meters(http, address, context):
+    exact = isinstance(address, dict)
+    live = "directory" not in context
+    floors = []
+    try:
+        if exact:
+            address = exact_address(**address)
+        aliases = {} if exact else _area_aliases()
+        if not live:
+            directory = _imported_directory(context["directory"], aliases)
+            meters = resolve_meter_text(directory, address, exact=exact)
+            if context.get("session_id"):
+                _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
+            return meters
 
-
-def _official_directory(http: httpx.Client, address: dict | MeterAddress, context: dict,
-                        catalog_level: Callable[..., tuple[RoomOption, ...]]) -> tuple[FloorDirectory, ...]:
-    _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
-    campuses = catalog_level("1")
-    candidates = []
-    if isinstance(address, MeterAddress):
-        aliases = _area_aliases()
+        _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
         scoped = {address.campus} if address.campus is not None else {
             campus for campus, names in aliases.items()
             if any(matches_area(address.place, campus, official, (alias,)) for alias, official in names.items())
         }
-        for campus in campuses:
-            if scoped and _campus_key(campus.name) not in scoped:
-                continue
-            for building in catalog_level("2", areaid=campus.id):
-                nicknames = _building_aliases(campus.name, building.name, aliases)
-                if address.matches_building(campus.name, building.name, nicknames):
-                    candidates.append((campus, building, nicknames))
-        if address.building_number is None and not address.is_longzihu_dorm:
-            prefixes = address.compact_building_prefixes([building.name for _, building, _ in candidates])
-            if prefixes:
-                candidates = [row for row in candidates if _numbered_building(row[1].name)[1] in prefixes]
-        requested_floor = address.floor
-    else:
-        campus_key = _campus_key(address["campus"])
-        building_key = _building_key(campus_key, address["building"])
-        for campus in campuses:
-            if _campus_key(campus.name) != campus_key:
-                continue
-            for building in catalog_level("2", areaid=campus.id):
-                if _building_key(campus_key, building.name) == building_key:
-                    candidates.append((campus, building, ()))
-        requested_floor = address.get("floor")
+        # 候选建议复用前两级目录，不为未命中的楼栋请求楼层、房间。
+        level = cache(partial(_level, http, context))
 
-    directory = []
-    for campus, building, nicknames in candidates:
-        parents = {"areaid": campus.id, "buildid": building.id}
-        for floor in _level(http, context, "3", **parents):
-            if requested_floor is not None and _floor(floor.name) != _floor(requested_floor):
-                continue
-            directory.append(FloorDirectory(
-                campus.name, building.name, floor.name, _level(http, context, "4", **parents, levelid=floor.id), nicknames,
-            ))
-    return tuple(directory)
+        def buildings(scope):
+            for campus in level("1"):
+                if scope and _campus_key(campus.name) not in scope:
+                    continue
+                for building in level("2", areaid=campus.id):
+                    names = _building_aliases(campus.name, building.name, aliases)
+                    yield campus.name, building.name, names, (campus, building)
+
+        for campus, building in address.matching_buildings(buildings(scoped), exact=exact):
+            parents = {"areaid": campus.id, "buildid": building.id}
+            for floor in _level(http, context, "3", **parents):
+                if address.floor is None or _floor(floor.name) == address.floor:
+                    rooms = _level(http, context, "4", **parents, levelid=floor.id)
+                    floors.append(FloorDirectory(campus.name, building.name, floor.name, rooms))
+        return select_meters(floors, address, require_pair=True, exact=exact)
+    except MeterLookupError as exc:
+        candidates = exc.candidates
+        if exc.reason == "no_match" and live and not exact and not floors:
+            candidates = suggest_targets([row[:3] for row in buildings(None)], address)
+        raise ElectricityLookupError(str(exc), candidates) from None
 
 
 def _imported_directory(entries: object, aliases: dict[str, dict[str, str]]) -> tuple[FloorDirectory, ...]:
@@ -353,12 +355,9 @@ def _imported_directory(entries: object, aliases: dict[str, dict[str, str]]) -> 
         raise ElectricityInputError("云缴费上下文中的官方房间目录格式无效。")
     directory = []
     for entry in entries:
-        if (
-            not isinstance(entry, dict)
-            or any(not isinstance(entry.get(key), str) or not entry[key].strip() for key in ("campus", "building", "floor"))
-            or not isinstance(entry.get("aliases", []), list)
-            or any(not isinstance(alias, str) or not alias.strip() for alias in entry.get("aliases", []))
-        ):
+        if (not _has_text_fields(entry, ("campus", "building", "floor"))
+                or not isinstance(entry.get("aliases", []), list)
+                or any(not isinstance(alias, str) or not alias.strip() for alias in entry.get("aliases", []))):
             raise ElectricityInputError("云缴费上下文中的官方房间目录格式无效。")
         directory.append(FloorDirectory(
             entry["campus"], entry["building"], entry["floor"], _room_options(entry.get("rooms")),
@@ -367,18 +366,32 @@ def _imported_directory(entries: object, aliases: dict[str, dict[str, str]]) -> 
     return tuple(directory)
 
 
+def _has_text_fields(data, keys):
+    return isinstance(data, dict) and all(isinstance(data.get(k), str) and data[k].strip() for k in keys)
+
+
 def validate_context(context: object) -> None:
-    if (
-        not isinstance(context, dict)
-        or not CONTEXT_FIELDS <= context.keys()
-        or not context.keys() <= CONTEXT_FIELDS | CONTEXT_EXTRAS
-        or any(not isinstance(context[field], str) or not context[field].strip() for field in CONTEXT_FIELDS - {"cookie"})
-        or not isinstance(context["cookie"], str)
-        or (not context["cookie"].strip() and not context.get("session_id"))
-    ):
+    if not (_has_text_fields(context, PROJECT_FIELDS | {"referer"})
+            and context.keys() <= CONTEXT_FIELDS | CONTEXT_EXTRAS
+            and isinstance(context.get("cookie"), str)
+            and (context["cookie"].strip() or context.get("session_id"))):
         raise ElectricityInputError("云缴费上下文缺少有效会话和项目字段。")
-    # An empty renewable cookie can still be exchanged. This check sends no request.
     _session_headers(context["cookie"] or "SESSION=expired", context["referer"])
+
+
+def _parse_address(address):
+    if isinstance(address, str):
+        try:
+            return parse_meter_text(address)
+        except MeterLookupError as exc:
+            raise ElectricityLookupError(str(exc), exc.candidates) from None
+    if isinstance(address, MeterAddress):
+        return address
+    if (_has_text_fields(address, ADDRESS_FIELDS) and address.keys() <= ADDRESS_FIELDS | {"meter", "floor"}
+            and address.get("meter") in (None, "aircon", "lighting", "both")
+            and (address.get("floor") is None or isinstance(address["floor"], str))):
+        return address
+    raise ElectricityInputError("地址需要 campus、building、room，可选 meter、floor。")
 
 
 def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, context: dict,
@@ -386,76 +399,10 @@ def query_address(http: httpx.Client, address: dict | str | MeterAddress, *, con
     """用官方目录定位电表，逐表返回读数或脱敏错误。"""
     progress = progress or MeterProgress()
     progress.reset(on_meter_error)
-    progress.read(http, context, address, read_meter, deadline)
-    return _finish_readings(progress.results, on_meter_error)
+    return progress.read(http, context, _parse_address(address), read_meter, deadline)
 
 
-def _resolve_address(http, address, context):
-    if not isinstance(address, (str, MeterAddress)) and (
-        not isinstance(address, dict)
-        or not ADDRESS_FIELDS <= address.keys() <= ADDRESS_FIELDS | {"meter", "floor"}
-        or any(not isinstance(address[key], str) or not address[key].strip() for key in ADDRESS_FIELDS)
-        or address.get("meter") not in (None, "aircon", "lighting", "both")
-        or (address.get("floor") is not None and not isinstance(address["floor"], str))
-    ):
-        raise ElectricityInputError("地址需要 campus、building、room，可选 meter、floor。")
-    validate_context(context)
-    if not context["cookie"].strip():
-        raise ElectricityExpiredError("云缴费会话已过期。")
-
-    _restore_jar(http, context)
-    live = "directory" not in context
-    directory: tuple[FloorDirectory, ...] = ()
-    catalog_level = cache(partial(_level, http, context))
-    try:
-        if isinstance(address, str):
-            address = parse_meter_text(address)
-        directory = (
-            _official_directory(http, address, context, catalog_level)
-            if live else _imported_directory(context["directory"], _area_aliases() if isinstance(address, MeterAddress) else {})
-        )
-        if isinstance(address, MeterAddress):
-            meters = resolve_meter_text(directory, address, require_pair=live)
-        else:
-            meters = resolve_meters(directory, **address, require_pair=live)
-        if not live and context.get("session_id"):
-            # 导入目录也要先探测会话，过期时才会触发自动换票。
-            _room_access(http, context, _query_cookie(http, context, ROOM_ACCESS))
-    except MeterLookupError as exc:
-        candidates = exc.candidates
-        if live and isinstance(address, MeterAddress) and exc.reason == "no_match" and not directory:
-            candidates = suggest_targets(_catalog(catalog_level), address)
-        raise ElectricityLookupError(str(exc), candidates) from None
-    return meters
-
-
-def _read_meter(http, context, meter, cookie):
-    room_ref = meter.query_params(
-        schoolcode=context["schoolcode"], pay_pro_id=context["payProId"], business_type=context["businesstype"],
-    )
-    reading = query_balance(http, room_ref, cookie=cookie, referer=context["referer"])
-    if reading.quantity is None:
-        raise ElectricityProtocolError("云缴费未返回该表电量。")
-    return reading
-
-
-def _finish_readings(results, on_meter_error):
-    if all(isinstance(value, ElectricityError) for value in results.values()):
-        for kind in (ElectricityAuthError, ElectricityAccessDenied):
-            for error in results.values():
-                if isinstance(error, kind):
-                    raise error
-        if len(results) == 1:
-            raise next(iter(results.values()))
-    return [
-        {"campus": meter.campus, "building": meter.building, "floor": meter.floor,
-         "room": meter.room, "meter": meter.kind, "label": meter.label,
-         **({"error": on_meter_error(value)} if isinstance(value, ElectricityError) else asdict(value))}
-        for meter, value in results.items()
-    ]
-
-
-def _load_context(path: Path) -> dict:
+def _load_context(path: Path, *, expected_scope=None) -> dict:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, encoding="utf-8") as file:
@@ -465,6 +412,8 @@ def _load_context(path: Path) -> dict:
             context = json.load(file)
             if not isinstance(context, dict):
                 raise ElectricityInputError("云缴费上下文必须是 JSON 对象。")
+            if expected_scope is not None and _scope(context) != expected_scope:
+                raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
             return context
     except PermissionError:
         raise
@@ -489,9 +438,9 @@ def _import_curl(text: str) -> dict:
     params = dict(parse_qsl(urlsplit(url).query))
     context = {
         "cookie": headers.get("cookie"), "referer": headers.get("referer"),
-        **{key: params.get(key) for key in ("schoolcode", "payProId", "businesstype")},
+        **{key: params.get(key) for key in PROJECT_FIELDS},
     }
-    if any(not isinstance(value, str) or not value.strip() for value in context.values()):
+    if not _has_text_fields(context, CONTEXT_FIELDS):
         raise ElectricityInputError("请复制 getRoomState.do 请求的 cURL，需含 Cookie、Referer 和缴费项目参数。")
     _session_headers(context["cookie"], context["referer"])
     return context
@@ -537,8 +486,7 @@ def _cookie_for(http: httpx.Client, url, *, required=False, require_session=Fals
 
 
 def _requires_session(context: dict) -> bool:
-    # Some older imported contexts use opaque Cookie names. Apply the SESSION
-    # check only to renewable logins that are known to contain this credential.
+    # 旧配置可能使用其他名称，只对明确含 SESSION 的可续期配置强制检查。
     return bool(context.get("session_id")) and (
         any(part.strip().startswith("SESSION=") for part in context["cookie"].split(";"))
         or any(row[0] == "SESSION" for row in context.get("cookie_jar") or ())
@@ -549,9 +497,12 @@ def _query_cookie(http: httpx.Client, context: dict, url: str) -> str:
     return _cookie_for(http, url, required=True, require_session=_requires_session(context))
 
 
-def _cookie_snapshot(http: httpx.Client) -> dict:
+def _cookie_snapshot(http: httpx.Client, context=None) -> dict:
     cookies = list(http.cookies.jar)
-    state = {"cookie": _cookie_for(http, ROOM_STATE)}
+    try:
+        state = {"cookie": _cookie_for(http, ROOM_STATE, require_session=bool(context and _requires_session(context)))}
+    except ElectricityExpiredError:
+        return {}  # 读数有效，但响应清除了登录态。
     if any(c.path != "/" or c.expires is not None or c.secure or c.domain != httpx.URL(ORIGIN).host
            for c in cookies):
         state["cookie_jar"] = [[c.name, c.value, c.domain, c.path, c.secure, c.expires] for c in cookies]
@@ -584,24 +535,8 @@ def _http_client(deadline: float | None) -> httpx.Client:
 
 def _query_once(context, address, deadline, progress, read_meter):
     with _http_client(deadline) as http:
-        # 补查只跑一次。此时仍有失败表也要保存另一块表带回的有效更新。
-        resuming = bool(progress.results)
-        progress.read(http, context, address, read_meter, deadline)
-        if not resuming:
-            for value in progress.results.values():
-                if isinstance(value, ElectricityAuthError):
-                    raise value
-        return _finish_readings(progress.results, progress.on_meter_error), _reading_cookies(http, context)
-
-
-def _reading_cookies(http, context):
-    if _requires_session(context):
-        try:
-            _query_cookie(http, context, ROOM_STATE)
-        except ElectricityExpiredError:
-            # A response may clear SESSION even after returning a valid reading.
-            return {}
-    return _cookie_snapshot(http)
+        outcomes = progress.read(http, context, address, read_meter, deadline)
+        return outcomes, _cookie_snapshot(http, context)
 
 
 def _legacy_owner(context: dict) -> str:
@@ -609,22 +544,19 @@ def _legacy_owner(context: dict) -> str:
 
 
 def _scope(context: dict) -> str:
-    # Legacy files may only identify their operator by an opaque session.
     owner = context.get("user_id") or context.get("login_name") or context.get("session_id") or _legacy_owner(context)
     fields = (owner, *(context.get(k) for k in sorted(PROJECT_FIELDS)))
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 def meter_job_key(context, address):
-    if "directory" in context:
-        directory = _imported_directory(context["directory"], _area_aliases())
-        try:
-            meters = resolve_meter_text(directory, address)
-        except MeterLookupError:
-            pass  # The normal query returns the actionable choices.
-        else:
-            return address.meter or "both", meters
-    return address
+    if "directory" not in context:
+        return address
+    directory = _imported_directory(context["directory"], _area_aliases())
+    try:
+        return address.meter or "both", resolve_meter_text(directory, address)
+    except MeterLookupError:
+        return address  # 由正式查询给出候选。
 
 
 def saved_scope(path: Path) -> str:
@@ -632,8 +564,7 @@ def saved_scope(path: Path) -> str:
 
 
 def _auth_stamp(context):
-    # A new receipt proves a renewal. Web pages can freely change their cookies
-    # (including SESSION paths) while still using the same native login.
+    # 页面更新 Cookie 不代表已完成续期。
     login = (_scope(context), context.get("session_id"), context.get("login_token"))
     return hashlib.sha256(json.dumps(login, sort_keys=True).encode()).hexdigest()
 
@@ -643,8 +574,7 @@ def _renewal_file_stamp(path):
         info = path.lstat()
     except FileNotFoundError:
         return None
-    # Every completed attempt replaces this file atomically, even when the
-    # native login token stays the same.
+    # 即使令牌不变，续期回执也会被原子替换。
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
@@ -655,9 +585,7 @@ _RENEWAL_ERRORS = {kind.__name__: kind for kind in (
 
 def _renew_query_session(path, receipt_path, seen, context, error, deadline):
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
-        current = _load_context(path)
-        if _scope(current) != _scope(context):
-            raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。") from None
+        current = _load_context(path, expected_scope=_scope(context))
         stamp = _auth_stamp(context)
         version = _renewal_file_stamp(receipt_path)
         last = _load_context(receipt_path) if version is not None and version != seen else {}
@@ -665,19 +593,18 @@ def _renew_query_session(path, receipt_path, seen, context, error, deadline):
             if last.get("error"):
                 kind = _RENEWAL_ERRORS.get(last["error"], ElectricityProtocolError)
                 raise kind(last["message"]) from None
-        else:
-            receipt = {"id": uuid4().hex, "stamp": stamp}
-            try:
-                report = refresh_saved(path, deadline=deadline)
-                if not report["recognized"]:
-                    if not report.get("session_expired") and report.get("reason"):
-                        raise ElectricityProtocolError(report["reason"]) from None
+            return current
+
+        try:
+            report = refresh_saved(path, deadline=deadline)
+            if not report["recognized"]:
+                if report.get("session_expired") or not report.get("reason"):
                     raise error
-            except ElectricityError as exc:
-                receipt.update(error=type(exc).__name__, message=str(exc))
-                atomic_write_json(receipt_path, receipt)
-                raise
-            atomic_write_json(receipt_path, receipt)
+                raise ElectricityProtocolError(report["reason"]) from None
+        except ElectricityError as exc:
+            atomic_write_json(receipt_path, {"stamp": stamp, "error": type(exc).__name__, "message": str(exc)})
+            raise
+        atomic_write_json(receipt_path, {"stamp": stamp})
         return _load_context(path)
 
 
@@ -685,40 +612,32 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                 deadline: float | None = None, expected_scope: str | None = None,
                 on_meter_error=str, read_meter=None, progress: MeterProgress | None = None) -> list[dict]:
     """用私有上下文文件查询；会话过期时先 pay.do 换票重试一次，有读数时回写 Cookie。"""
-    if isinstance(address, str):
-        try:
-            address = parse_meter_text(address)
-        except MeterLookupError as exc:
-            raise ElectricityLookupError(str(exc)) from None
+    address = _parse_address(address)
     # 读取时避开尚未完成的续期，普通网络查询期间不占锁。
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
-        context = _load_context(path)
+        context = _load_context(path, expected_scope=expected_scope)
         receipt_path = Path(f"{path}.renewal.json")
         can_refresh = auto_refresh and bool(context.get("session_id"))
         seen = _renewal_file_stamp(receipt_path) if can_refresh else None
-        if expected_scope is not None and _scope(context) != expected_scope:
-            raise ElectricityAuthError("缴费账号或项目已切换，请重新查询。")
     progress = progress or MeterProgress()
-    progress.reset(on_meter_error)
-    for attempt in range(2):
+    progress.reset(on_meter_error, renew=can_refresh)
+    try:
+        outcomes, cookies = _query_once(context, address, deadline, progress, read_meter)
+    except ElectricityAuthError as exc:
+        if not can_refresh:
+            raise
+        progress.renew = False
         try:
+            context = _renew_query_session(path, receipt_path, seen, context, exc, deadline)
             outcomes, cookies = _query_once(context, address, deadline, progress, read_meter)
-            break
-        except ElectricityAuthError as exc:
-            if attempt or not can_refresh:
-                if progress.results:
-                    return _finish_readings(progress.results, on_meter_error)
-                raise
-            try:
-                context = _renew_query_session(path, receipt_path, seen, context, exc, deadline)
-            except (ElectricityError, OSError) as error:
-                if isinstance(error, TimeoutError):
-                    error = ElectricityTimeout("刷新电费登录态超时，请稍后再试。")
-                elif isinstance(error, OSError):
-                    error = ElectricityInputError("暂时无法读写电费登录态，请联系管理员。")
-                if partial_results := progress.partial(error):
-                    return partial_results
-                raise
+        except (ElectricityError, OSError) as error:
+            if isinstance(error, TimeoutError):
+                error = ElectricityTimeout("刷新电费登录态超时，请稍后再试。")
+            elif isinstance(error, OSError):
+                error = ElectricityInputError("暂时无法读写电费登录态，请联系管理员。")
+            if partial_results := progress.partial(error):
+                return partial_results
+            raise
     old_cookies = {k: context[k] for k in ("cookie", "cookie_jar") if k in context}
     if cookies.get("cookie") and cookies != old_cookies and any("error" not in item for item in outcomes):
         try:
@@ -731,33 +650,6 @@ def query_saved(path: Path, address: dict | str | MeterAddress, *, auto_refresh:
                 uuid4().hex[:16].upper(), type(exc).__name__, getattr(exc, "errno", None),
             )
     return outcomes
-
-
-_EXCHANGE_HTTP_REASONS = {
-    401: "上游身份认证未通过",
-    403: "上游拒绝本次请求",
-    429: "上游限制请求频率",
-    500: "上游服务内部故障",
-    502: "网关收到无效的后端响应",
-    503: "上游服务暂不可用",
-    504: "网关等待后端响应超时",
-}
-
-
-def _exchange_get(http: httpx.Client, url, **kwargs) -> httpx.Response:
-    try:
-        response = http.get(url, **kwargs)
-    except (httpx.TimeoutException, ElectricityTimeout):
-        raise ElectricityTimeout("刷新电费登录态超时，未收到 HTTP 状态码，请稍后再试。") from None
-    except httpx.DecodingError:
-        raise ElectricityProtocolError("刷新电费登录态失败，无法解码云缴费响应，请稍后再试。") from None
-    except httpx.RequestError:
-        raise ElectricityNetworkError("刷新电费登录态失败，无法连接云缴费换票接口，请稍后再试。") from None
-    if response.is_error:
-        code = response.status_code
-        reason = _EXCHANGE_HTTP_REASONS.get(code, "上游服务出错" if response.is_server_error else "上游拒绝本次请求")
-        raise ElectricityProtocolError(f"刷新电费登录态失败（HTTP {code}）。{reason}，请稍后再试。")
-    return response
 
 
 def _exchange_destination(base: httpx.URL, location: str) -> httpx.URL:
@@ -777,9 +669,9 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
         return {"page_status": None, "issued": [], "recognized": False, "reason": "缺少 session_id。"}
     _restore_jar(http, context, renew=True)
     base = _cookie_for(http, PAY_EXCHANGE)
-    page = _exchange_get(http, PAY_EXCHANGE, params={
+    page = _get(http, PAY_EXCHANGE, exchange=True, params={
         "customerId": str(context.get("custom_id") or "1"), "token": session_id, **EXCHANGE_PARAMS,
-    }, headers={"Cookie": base, **EXCHANGE_HEADERS}, follow_redirects=False)
+    }, headers={"Cookie": base, **EXCHANGE_HEADERS})
     jar = {item.name: item.value for item in http.cookies.jar}
     report = {"page_status": page.status_code, "issued": sorted(jar)}
     if not jar.get("SESSION") or not page.has_redirect_location:
@@ -792,7 +684,7 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
     current = httpx.URL(PAY_EXCHANGE)
     for _ in range(3):
         current = _exchange_destination(current, page.headers["location"])
-        page = _exchange_get(http, current, headers={"Cookie": _cookie_for(http, current)}, follow_redirects=False)
+        page = _get(http, current, exchange=True, headers={"Cookie": _cookie_for(http, current)})
         if not page.has_redirect_location:
             break
     else:
@@ -813,9 +705,12 @@ def _exchange_cookie(http: httpx.Client, context: dict, session_id: str | None) 
     return report | {"recognized": True, "follow_status": page.status_code, **cookies}
 
 
-def _login_device(context: dict) -> dict:
-    return {"deviceId": context.get("device_id", ""), "telephoneModel": context.get("device_model"),
-            "shebeixinghao": context.get("device_product"), "telephoneInfo": context.get("device_release")}
+def _exchange_saved(path, context, deadline):
+    with _http_client(deadline) as http:
+        report = _exchange_cookie(http, context, context.get("session_id"))
+    if report["recognized"]:
+        _save_cookies(path, context, {k: report.pop(k) for k in ("cookie", "cookie_jar") if k in report})
+    return report
 
 
 def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
@@ -823,21 +718,15 @@ def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
     with file_transaction(path, timeout=_seconds_left(deadline, 30)):
         context = _load_context(path)
         validate_context(context)
-        with _http_client(deadline) as http:
-            report = _exchange_cookie(http, context, context.get("session_id"))
-        if report["recognized"]:
-            _save_cookies(path, context, {k: report.pop(k) for k in ("cookie", "cookie_jar") if k in report})
-            return report
-        if not report.get("session_expired") or not all(
-            context.get(field) for field in ("login_token", "user_id", "login_name", "device_id")
-        ):
+        report = _exchange_saved(path, context, deadline)
+        if not report.get("session_expired") or not all(context.get(field) for field in LOGIN_FIELDS):
             return report
         try:
             # 认证域和两次云缴费换票分别用独立 Cookie jar。
             with _http_client(deadline) as auth_http:
                 session, user = login_and_refresh(
                     auth_http, token=context["login_token"], user_id=context["user_id"],
-                    user_name=context["login_name"], device=_login_device(context))
+                    user_name=context["login_name"], device={k: context.get(v) for k, v in DEVICE_FIELDS.items()})
         except AuthTimeout:
             raise ElectricityTimeout("刷新电费登录态超时，请稍后再试。") from None
         except AuthNetworkError:
@@ -851,11 +740,7 @@ def refresh_saved(path: Path, *, deadline: float | None = None) -> dict:
                    "session_id": session.session,
                    "custom_id": str(user.get("customId") or context.get("custom_id") or "")}
         atomic_write_json(path, context)
-        with _http_client(deadline) as http:
-            report = _exchange_cookie(http, context, context["session_id"]) | {"token_refreshed": True}
-        if report["recognized"]:
-            _save_cookies(path, context, {k: report.pop(k) for k in ("cookie", "cookie_jar") if k in report})
-    return report
+        return _exchange_saved(path, context, deadline) | {"token_refreshed": True}
 
 
 def split_readings(outcomes):
@@ -876,31 +761,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.keep_renewal and (not args.import_curl or args.refresh):
         parser.error("--keep-renewal 只用于 --import-curl")
     try:
+        if (args.refresh or args.import_curl) and args.context is None:
+            raise ElectricityInputError("刷新或导入需要 --context 指定保存位置。")
         if args.refresh:
-            if args.context is None:
-                raise ElectricityInputError("--refresh 需要 --context。")
             report = refresh_saved(args.context)
             print(json.dumps(report, ensure_ascii=False))
             return 0 if report["recognized"] else 1
         if args.import_curl:
-            if args.context is None:
-                raise ElectricityInputError("--import-curl 需要 --context 指定保存位置。")
             context = _import_curl(sys.stdin.read())
             with file_transaction(args.context):
-                if args.context.exists():
-                    previous = _load_context(args.context)
-                    cookie_changed = previous.get("cookie") != context["cookie"]
-                    school_changed = previous.get("schoolcode") != context["schoolcode"]
-                    if cookie_changed or school_changed:
-                        previous.pop("cookie_jar", None)
-                    if school_changed or (cookie_changed and not args.keep_renewal):
-                        previous.pop("operator_scope", None)
-                        for field in RENEWAL_FIELDS:
-                            previous.pop(field, None)
-                    if cookie_changed or any(previous.get(key) != context[key] for key in PROJECT_FIELDS):
-                        previous.pop("directory", None)
-                    context = {**previous, **context}
-                atomic_write_json(args.context, context)
+                previous = _load_context(args.context) if args.context.exists() else {}
+                changed = {key for key in context if previous.get(key) != context[key]}
+                if changed & {"cookie", "schoolcode"}:
+                    previous.pop("cookie_jar", None)
+                if "schoolcode" in changed or ("cookie" in changed and not args.keep_renewal):
+                    for field in RENEWAL_FIELDS | {"operator_scope"}:
+                        previous.pop(field, None)
+                if changed & (PROJECT_FIELDS | {"cookie"}):
+                    previous.pop("directory", None)
+                atomic_write_json(args.context, {**previous, **context})
             print(f"已保存云缴费登录态：{args.context}", file=sys.stderr)
             return 0
 

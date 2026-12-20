@@ -2,7 +2,6 @@
 
 import re
 import unicodedata
-from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -93,10 +92,6 @@ def _numbered_building(value: str) -> tuple[str, str] | None:
     return (match[1], match[2]) if match else None
 
 
-def _room_label(value: str) -> str:
-    return _normalize(value).removesuffix("房间")
-
-
 def _area(value: str) -> str:
     return re.sub(r"(?:学生公寓|公寓|宿舍|园区)$", "", value)
 
@@ -114,11 +109,11 @@ class MeterAddress:
     def is_longzihu_dorm(self) -> bool:
         return self.campus == _LONGZIHU_CAMPUS and self.place in _LONGZIHU_DORMS and self.building_number is None
 
-    def matches_building(self, campus: str, building: str, aliases: tuple[str, ...]) -> bool:
+    def matches_building(self, campus: str, building: str, aliases: tuple[str, ...], *, exact=False) -> bool:
         campus_key = _campus_key(campus)
         if self.campus is not None and campus_key != self.campus:
             return False
-        if self.is_longzihu_dorm:
+        if exact or self.is_longzihu_dorm:
             return _building_key(campus_key, building) == self.place
         numbered = _numbered_building(building)
         if numbered is None:
@@ -127,14 +122,24 @@ class MeterAddress:
         return self.building_number in (None, number) and matches_area(self.place, campus, stem, aliases)
 
     def compact_building_prefixes(self, buildings: Sequence[str]) -> set[str]:
-        numbers = [_numbered_building(building) for building in buildings]
-        prefixes = {
-            entry[1] for entry in numbers
-            if entry is not None and len(entry[1]) < len(self.number) and self.number.startswith(entry[1])
-        }
+        prefixes = {parts[1] for name in buildings if (parts := _numbered_building(name))
+                    and self.number.startswith(parts[1]) and self.number != parts[1]}
         if not prefixes and len(buildings) > 1:
             raise MeterLookupError("该园区有多个楼栋，请补楼号。")
         return prefixes
+
+    def matching_buildings(self, rows, *, exact=False, per_floor=False):
+        """先按校区、园区或指定楼栋过滤。导入目录每层一行，判断是否跨栋前要去重。"""
+        matches = [(campus, name, data) for campus, name, aliases, data in rows
+                   if self.matches_building(campus, name, aliases, exact=exact)]
+        if not exact and self.building_number is None and not self.is_longzihu_dorm:
+            buildings = [(campus, name) for campus, name, _ in matches]
+            if per_floor:
+                buildings = {(_normalize(campus), _building(name)) for campus, name in buildings}
+            prefixes = self.compact_building_prefixes([name for _, name in buildings])
+            if prefixes:
+                return [data for _, name, data in matches if _numbered_building(name)[1] in prefixes]
+        return [data for _, _, data in matches]
 
 
 def parse_meter_text(text: str, *, meter: str | None = None, floor: str | None = None) -> MeterAddress:
@@ -188,14 +193,10 @@ def matches_area(place: str, campus: str, stem: str, aliases: tuple[str, ...]) -
 
 
 def _similarity(place: str, names: Sequence[str]) -> float:
-    scored = 0.0
-    for name in names:
-        if not name:
-            continue
-        scored = max(scored, SequenceMatcher(None, place, name).ratio())
-        if len(name) >= 2 and (name in place or place in name):
-            scored = max(scored, 0.85)
-    return scored
+    score = max((SequenceMatcher(None, place, name).ratio() for name in names if name), default=0.0)
+    if any(len(name) >= 2 and (name in place or place in name) for name in names):
+        return max(score, 0.85)
+    return score
 
 
 def _candidate(campus: str, building: str, room: str, meter: str | None, floor: str | None = None) -> LookupCandidate:
@@ -240,22 +241,15 @@ def suggest_targets(
 
 
 def resolve_meter_text(
-    directory: tuple[FloorDirectory, ...], address: MeterAddress | str, *, require_pair: bool = False,
+    directory: tuple[FloorDirectory, ...], address: MeterAddress | str, *, require_pair: bool = False, exact=False,
 ) -> tuple[ResolvedMeter, ...]:
     if isinstance(address, str):
         address = parse_meter_text(address)
-    entries = [entry for entry in directory
-               if address.matches_building(entry.campus, entry.building, entry.aliases)]
-    compact = address.building_number is None and not address.is_longzihu_dorm
-    if compact:
-        buildings = {(_normalize(e.campus), _building(e.building)) for e in entries}
-        prefixes = address.compact_building_prefixes([name for _, name in buildings])
-        if prefixes:
-            entries = [e for e in entries if _numbered_building(e.building)[1] in prefixes]
+    rows = ((e.campus, e.building, e.aliases, e) for e in directory)
+    floors = address.matching_buildings(rows, exact=exact, per_floor=True)
     if address.floor is not None:
-        entries = [e for e in entries if _floor(e.floor) == address.floor]
-    return _select_meters(entries, address.number, address.meter, require_pair,
-                          compact=compact, untyped=address.is_longzihu_dorm)
+        floors = [e for e in floors if _floor(e.floor) == address.floor]
+    return select_meters(floors, address, require_pair, exact=exact)
 
 
 def resolve_meters(
@@ -264,6 +258,11 @@ def resolve_meters(
     require_pair: bool = False,
 ) -> tuple[ResolvedMeter, ...]:
     """directory 包含该分表楼栋的候选楼层，ID 来自每层官方 roomlist。"""
+    address = exact_address(campus, building, room, meter, floor)
+    return resolve_meter_text(directory, address, require_pair=require_pair, exact=True)
+
+
+def exact_address(campus, building, room, meter=None, floor=None) -> MeterAddress:
     if not all(isinstance(item, str) for item in (campus, building, room)):
         raise MeterLookupError("请给出校区、楼栋和实际房号。")
     campus_key = _campus_key(campus)
@@ -276,28 +275,24 @@ def resolve_meters(
     if floor is not None and (not isinstance(floor, str) or not _floor(floor)):
         raise MeterLookupError("楼层格式无效。")
 
-    floors = [
-        entry for entry in directory
-        if _campus_key(entry.campus) == campus_key
-        and _building_key(campus_key, entry.building) == building_key
-        and (floor is None or _floor(entry.floor) == _floor(floor))
-    ]
-    if not floors:
+    return MeterAddress(building_key, room_number, meter, floor=_floor(floor) if floor else None, campus=campus_key)
+
+
+def select_meters(floors: Sequence[FloorDirectory], address: MeterAddress, require_pair: bool, *, exact=False):
+    """只从已匹配楼栋和楼层的目录中取表。连写编号需有同层房号佐证。"""
+    if exact and not floors:
         raise MeterLookupError("官方目录中未匹配到该校区、楼栋或楼层。", reason="no_match")
-    return _select_meters(floors, room_number, meter, require_pair, compact=False,
-                          untyped=campus_key == _LONGZIHU_CAMPUS and building_key in _LONGZIHU_DORMS)
-
-
-def _select_meters(floors, number, meter, require_pair, *, compact, untyped):
-    """每层只建一次房号索引。连写编号必须有同层目录佐证才可拆成楼号和房号。"""
+    untyped, meter = address.is_longzihu_dorm, address.meter
+    compact = not exact and address.building_number is None
     if untyped and meter is not None:
         raise MeterLookupError("暂无法确认龙子湖该房间的表型，去掉空调或照明选项后可查官方读数。")
     matches = {}
     for entry in floors:
-        labels = defaultdict(list)
+        labels = {}
         for item in entry.rooms:
-            labels[_room_label(item.name)].append(item)
-        room = number
+            label = _normalize(item.name).removesuffix("房间")
+            labels[label] = None if label in labels else item
+        room = address.number
         names = {"unknown": room}
         if not untyped:
             building = _numbered_building(entry.building)
@@ -322,9 +317,9 @@ def _select_meters(floors, number, meter, require_pair, *, compact, untyped):
         for kind, name in names.items():
             if name not in labels:
                 continue
-            if len(labels[name]) != 1:
+            option = labels[name]
+            if option is None:
                 raise MeterLookupError("官方目录有重复电表项，请核对房间。")
-            option = labels[name][0]
             if not option.id.strip():
                 raise MeterLookupError("官方目录未提供电表 ID。")
             options[kind] = ResolvedMeter(kind, entry.campus, entry.building, entry.floor, room, option.name, option.id)
@@ -346,9 +341,9 @@ def _select_meters(floors, number, meter, require_pair, *, compact, untyped):
         raise MeterLookupError("空调和照明指向同一目录 ID，请核对表型。")
     if require_pair and not untyped and len(options) != 2:
         raise MeterLookupError("目录未确认该房间为空调、照明分表，请核对表型。")
+    if meter == "both" and len(options) != 2:
+        raise MeterLookupError("目录未同时提供空调表和照明表。")
     if meter in (None, "both"):
-        if meter == "both" and len(options) != 2:
-            raise MeterLookupError("目录未同时提供空调表和照明表。")
         return tuple(options.values())
     if meter not in options:
         raise MeterLookupError("官方目录未找到指定类型的电表。")
