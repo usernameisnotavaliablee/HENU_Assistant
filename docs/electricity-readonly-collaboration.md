@@ -1,6 +1,6 @@
 # 电费只读功能协作说明
 
-适用于 `feat/electricity-readonly`，目标交付形态为 LangBot 插件。以下进度核对于 2026 年 11 月 20 日，代码基线以当前 HEAD 为准。
+2026 年 12 月 20 日更新。`refactor/electricity-mcp` 基于 `fix/electricity-readonly-hardening` 的 `55409d5`，提供 LangBot 私聊和 MCP 两种入口。此前实测记录保留各自的提交和日期。
 
 ## 接手入口
 
@@ -20,7 +20,8 @@
 
 | 工作项 | 当前状态 |
 | --- | --- |
-| 只读查询核心 | 已实现有效云缴费会话下的目录查询、选表与剩余电量查询 |
+| 只读查询核心 | 简写与 JSON 地址共享目录选表。按表保存成功和失败，只补查会话失效的表，超时保留已成功读数 |
+| MCP | 独立 stdio 和统一校园服务均注册 `electricity_query`。已用 MCP 客户端验证工具发现、结构化响应、部分成功和候选地址重查 |
 | 宿舍地址解析 | 已实现简写和地址 JSON；默认查询双表，指定表型时查询单表；保留部分成功结果。多层同号时提供最多 3 个可重查的楼层候选 |
 | App 与 Python 对照 | 已有北苑、东苑宿舍双表对照记录；样本范围和复现方法见实测文档 |
 | 登录态保存与服务器部署 | 已实现 cURL 导入为私有上下文、有读数时合并服务端新发的 Cookie；在已导入的项目文件上用 `ops/wmxy-login.py` 补齐续期信息，选房校验通过才更新 Cookie |
@@ -57,6 +58,8 @@
 | 地址解析、目录匹配与表型解析 | [campus_core/electricity_meter.py](../campus_core/electricity_meter.py) |
 | 已确认的园区别名 | [campus_core/config/electricity_area_aliases.toml](../campus_core/config/electricity_area_aliases.toml) |
 | 合成查询与解析测试 | [test_electricity_client.py](../tests/test_electricity_client.py)、[test_electricity_meter.py](../tests/test_electricity_meter.py) |
+| MCP 注册及只读工具 | [henu_mcp/tools/electricity.py](../henu_mcp/tools/electricity.py)、[test_electricity_mcp.py](../tests/test_electricity_mcp.py) |
+| 私聊合查与回信 | [electricity_queue.py](../henu_plugin/electricity_queue.py)、[electricity_replies.py](../henu_plugin/electricity_replies.py) |
 | Bot 命令与回复 | [henu_plugin/cli.py](../henu_plugin/cli.py) 的 `electricity` 分支、[henu_plugin/service.py](../henu_plugin/service.py) 的 `_electricity_query` |
 | 原生登录与续期 | [campus_core/wmxy_auth.py](../campus_core/wmxy_auth.py)、[test_wmxy_auth.py](../tests/test_wmxy_auth.py) |
 
@@ -67,7 +70,7 @@
 - 修改查询或解析后，使用项目 Python 环境运行合成测试：
 
   ```bash
-  python -m pytest -q tests/test_electricity_client.py tests/test_electricity_meter.py
+  python -m pytest -q tests/test_electricity_*.py tests/test_qq_unified_responses.py tests/test_wmxy_auth.py
   ```
 
 - 接入 LangBot CLI、QQ 路由或打包后，补跑实测文档列出的对应回归；环境准备和完整检查沿用 `AGENTS.md`。

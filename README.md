@@ -53,6 +53,25 @@ cp -n .env.example .env            # 已有 .env 时请勿覆盖
 | `PLUGIN_DEBUG_KEY` | 调试鉴权；空表示关闭 |
 | **`HENU_MASTER_KEY`** | 凭据加密主密钥；**生产必填且保持稳定** |
 
+## 宿舍电量 MCP
+
+从仓库根目录启动独立 stdio 服务，只注册只读工具 `electricity_query`。Python 环境需已安装 `requirements.txt` 中的依赖。沿用 QQ 插件已有的运营者云缴费上下文，文件放在部署目录外，由当前用户持有，权限设为 `0600`。
+
+```bash
+export HENU_ELECTRICITY_CONTEXT=/private/henu/operator.json
+python -m henu_mcp.tools.electricity
+```
+
+MCP 客户端的工作目录设为仓库根目录，启动命令填虚拟环境中 Python 的绝对路径，参数填 `["-m", "henu_mcp.tools.electricity"]`。也可以在仓库根目录的 `.env` 中配置同名路径。已使用 `python mcp_server.py` 的客户端可直接调用同一工具。
+
+```json
+{"address":"东苑26638","meter":"lighting","floor":"6"}
+```
+
+仅 `address` 必填。默认查询可用表，`lighting` 查照明，`aircon` 查空调，`both` 要求目录包含双表。剩余电量和单位在 `readings` 中，失败表单列在 `errors` 中。若收到 `candidates`，让用户选定候选，再将该项的 `command_text` 作为 `address` 重查。
+
+QQ 私聊和 MCP 直接复用查询核心。QQ 负责排队与补发，MCP 直接返回本次结果。详见[电费查询验证记录](docs/electricity-readonly-verification.md)。
+
 ## CI 发布
 
 `.github/workflows/release-lbp.yaml`：对 `langbot-plugin` 的 tag 会安装依赖与 `lbp`、执行 `lbp build`，并把 `dist/*.lbpkg` 上传到 GitHub Release。

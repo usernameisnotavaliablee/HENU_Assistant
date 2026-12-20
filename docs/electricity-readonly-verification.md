@@ -251,3 +251,25 @@ printf '%s\n' '东苑25 534照明' | "$PY" -B -m campus_core.electricity_client 
 | 输错地址后回复「选第二个」 | 使用同一机器人、同一私聊最近一次候选的完整地址，包括表型和楼层 |
 
 复现长等待可运行 `HENU_TEST_ELECTRICITY_REAL_WAIT=1 python -m pytest -q tests/test_qq_unified_responses.py -k timeout_keeps_slot`。部署模型可用 `ops/evaluate_qq_agent.py` 的六个电费场景另测。实际 QQ 送达和简单问句的模型耗时留给部署端验收。QQ Official 需要可主动发私聊的宿主。旧版发送方法会直接返回；仓库已有验证回执 ID 的[宿主适配说明](qq-live-acceptance-20261019.md#宿主主动发送空实现修正)。如果 QQ 已收下消息但连接在确认前中断，重发可能产生两条相同结果。
+
+## 2026-12-20 电费查询精简与 MCP
+
+在 `fix/electricity-readonly-hardening` 的 `55409d5` 上改造，以下结果对应代码提交 `44db365`。学校和 QQ 用合成数据，MCP 使用 Python SDK 的真实客户端和服务端。未查真实宿舍，未向 QQ 发消息。
+
+| 检查 | 结果 |
+| --- | --- |
+| 独立 stdio | 从其他工作目录启动，握手成功，只列出 `electricity_query`，能调用并返回楼层候选 |
+| 统一校园 MCP | 同一工具标记为只读。合成双表一表失败时，另一表的电量、单位和失败表的错误都能返回 |
+| 地址和续期 | 同层连写编号出现多重歧义时停止选表。续期只补查失效表，部分成功时保留有效读数和更新 |
+| 私聊 | 合查时隔离各自卡片信息。对话取消后原私聊只收到一次补发。另一实例完成旧票后，新请求可重新登记 |
+| 超时和排队 | 实际等待两个 20 秒周期，超时请求占用名额直到后台退出，排队的下一单仍有完整预算 |
+| 回归 | 原版六个相关测试文件在新代码上 236 项通过。更新后同范围加 MCP 共 254 项通过 |
+| 全仓 | 原版 1270 项通过，新版 1288 项通过。两次均跳过 2 项，均有 1 项空教室卡片文案断言失败，期望包含「现场为准」 |
+| 编译和构建 | Python 3.13 编译和 `lbp build` 通过。插件内含工具、查询核心与别名表，未包含私有上下文与待回信库 |
+
+可在仓库根目录重复运行以下检查。
+
+```bash
+python -m pytest -q tests/test_electricity_*.py tests/test_qq_unified_responses.py tests/test_wmxy_auth.py
+HENU_TEST_ELECTRICITY_REAL_WAIT=1 python -m pytest -q tests/test_qq_unified_responses.py -k timeout_keeps_slot
+```
