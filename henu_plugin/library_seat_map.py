@@ -366,7 +366,9 @@ def seat_card(area, window, result, image_ok=False):
     available = result.get('available_count', len(seats))
     reserved = result.get('reserved_count')
     counts = result.get('status_counts')
-    if type(reserved) is not int and isinstance(counts, dict) and counts:
+    if result.get("unknown_count"):
+        reserved = None
+    elif type(reserved) is not int and isinstance(counts, dict) and counts:
         reserved = counts.get('2', 0)
     lines = [
         escape(name),

@@ -11,8 +11,8 @@ def seat_state(row):
         return "unknown"
     if status == "0" and not name:
         return "closed"
-    if status == "1" and name in {"", "空闲", "可用"}:
-        return "free"
+    if status == "1":
+        return "free" if name in {"", "空闲", "可用"} else "unknown"
     if status == "2" and name == "已预约":
         return "reserved"
     if name in {"使用中", "在用", "已占用"}:

@@ -175,7 +175,9 @@ class SeatReservationMixin:
             times = date_row.get("times") or []
             if not times:
                 raise RuntimeError(f"{day} 未返回可预约时段")
-            active_slots = [item for item in times if str(item.get("status", "1")) == "1"] or times
+            active_slots = [item for item in times if str(item.get("status", "1")) == "1"]
+            if not active_slots:
+                raise RuntimeError(f"{day} 没有开放的预约时段")
             first_slot = active_slots[0]
             slot_rows: list[tuple[int, int, dict[str, Any]]] = []
             for item in active_slots:
@@ -200,7 +202,10 @@ class SeatReservationMixin:
                         f"没有满足时间窗口 {self._format_time_window(requested_start_hhmm, requested_end_hhmm)} 的可预约时段"
                         + (f"，可选时段: {', '.join(available)}" if available else "")
                     )
-                first_slot = matched_slots[0]
+                # 学校可能先列出短时段。优先使用与用户请求完全一致的时段。
+                first_slot = next((item for item in matched_slots
+                                   if self._to_hhmm(item.get("start")) == requested_start_hhmm
+                                   and self._to_hhmm(item.get("end")) == requested_end_hhmm), matched_slots[0])
             elif requested_start_min is not None:
                 if slot_rows:
                     matched = None

@@ -45,14 +45,14 @@ DAY = "2026-10-21"
 FREE = {"no": "002", "status": "1", "status_name": "空闲"}
 
 
-def lookup(monkeypatch, *, day=DAY, start="14:00", payload=None):
+def lookup(monkeypatch, *, day=DAY, start="14:00", payload=None, slots=None):
     """使用真实的日期、时段选择和座位解析逻辑，只替换外部数据来源。"""
     bot = HenuCampusBot.__new__(HenuCampusBot)
     bot._is_token_valid = lambda: True
     bot._resolve_area = lambda *_: ("30", "701 七层南自习室")
     slot = dict(start=start, end="16:00", id="slot", status=1)
     bot._get_space_map = lambda *_: {
-        "type": "1", "date": {"reserveType": "1", "list": [{"day": day, "times": [slot]}]}
+        "type": "1", "date": {"reserveType": "1", "list": [{"day": day, "times": slots if slots is not None else [slot]}]}
     }
     sent = []
 
@@ -81,29 +81,39 @@ def test_seat_exact_window(monkeypatch):
 @pytest.mark.parametrize("day,start", [("2026-10-22", "14:00"), (DAY, "15:00")])
 def test_seat_actual_window_must_match_the_success_card(monkeypatch, day, start):
     data, sent, text = lookup(monkeypatch, day=day, start=start)
-    if data["success"] and data.get("available_count") is not None:
-        actual_day, actual_start, actual_end = sent[-1]
-        assert data["target_date"] == actual_day and actual_day in text, (sent, text)
-        times = re.findall(r"\d\d:\d\d", data["time_window"])
-        assert times == [actual_start, actual_end], (sent, text)
-        assert actual_start in text and actual_end in text
+    assert not data["success"] and data["error_code"] == "query_failed"
+    assert sent == [] and "空闲座位：" not in text
 
 
-def test_conflicting_seat_is_not_an_available_seat(monkeypatch):
-    rows = [dict(FREE), {"no": "003", "status": "1", "status_name": "已预约"}]
+def test_disabled_slot_cannot_supply_availability(monkeypatch):
+    data, sent, _ = lookup(monkeypatch, slots=[dict(start="14:00", end="16:00", id="closed", status=0)])
+    assert not data["success"] and not sent
+
+
+def test_exact_slot_is_preferred_to_shorter_slot(monkeypatch):
+    slots = [dict(start="14:00", end=end, id=end, status=1) for end in ("15:00", "16:00")]
+    data, sent, _ = lookup(monkeypatch, slots=slots)
+    assert data["success"] and sent == [(DAY, "14:00", "16:00")]
+
+
+@pytest.mark.parametrize("label", ["已预约", "使用中", "不可用"])
+def test_conflicting_seat_is_not_an_available_seat(monkeypatch, label):
+    rows = [dict(FREE), {"no": "003", "status": "1", "status_name": label}]
     data, _, text = lookup(monkeypatch, payload={"list": rows})
-    if data["success"]:
-        assert [item["no"] for item in data["seats"]] == ["002"], text
-        assert data.get("available_count") in (None, 1), text
-        assert not re.search(r"空闲座位：.*003", text), text
+    assert data["success"] and data["unknown_count"] == 1 and data["available_count"] is None
+    assert [item["no"] for item in data["seats"]] == ["002"]
+    assert "空闲座位：002" in text and "1 座状态未知" in text and "已预约 0 座" not in text
+    assert not re.search(r"空闲座位：.*003", text), text
 
 
 @pytest.mark.parametrize("payload", [{}, {"list": [{"no": "005", "status": "99"}]}])
 def test_missing_or_uninterpretable_seats_do_not_prove_zero(monkeypatch, payload):
     data, _, text = lookup(monkeypatch, payload=payload)
-    assert not data["success"] or (
-        data.get("available_count") is None and "剩余 0 座" not in text
-    ), text
+    if "list" in payload:
+        assert data["success"] and data["available_count"] is None and "1 座状态未知" in text
+    else:
+        assert not data["success"] and data["error_code"] == "query_failed"
+    assert "剩余 0 座" not in text
 
 
 def test_partial_classroom_evidence_cannot_certify_an_empty_room(tmp_path, monkeypatch):
@@ -119,11 +129,11 @@ def test_partial_classroom_evidence_cannot_certify_an_empty_room(tmp_path, monke
     monkeypatch.setattr(query, "sync_schedule", lambda **kwargs: NS(sync_status="success", error=""))
     data = api.empty_classroom_query(view="free", term_code="2026,1", week=9, day_of_week=2,
                                      period=2, campus_code="02", building_code="18", freshness="live")
-    if data.get("success"):
-        assert data["freshness"]["partial"]
-        text = pages(data, "empty_classroom_query")
-        assert not re.search(r"1\s*间空(?:闲)?教室", text + data.get("msg", "")), text
-        assert any(s in text for s in ("核验", "无法确认", "不完整", "未确认")), text
+    assert data["success"] and data["freshness"]["partial"]
+    assert data["availability_verified"] is False and data["rooms"] == [] and data["total"] is None
+    text = pages(data, "empty_classroom_query")
+    assert "待核验" in text and "金明综合楼3101" not in text
+    assert "间空教室" not in text and "空闲教室" not in data["msg"]
 
 
 @pytest.mark.parametrize("tag", ["font", "span"])
@@ -131,23 +141,15 @@ def test_timetable_markup_change_cannot_become_a_verified_day_off(tag, tmp_path,
     cells = "".join(f"<{tag}>{s}</{tag}>" for s in ("数据结构", "张老师", "1-18周 二[1-2]", "教室101"))
     html = ('<table id="mytable"><tr><td>节次</td><td>星期一</td><td>星期二</td></tr>'
             f'<tr><td>一</td><td></td><td><div>{cells}</div></td></tr></table>')
-    try:
-        parsed = parse_schedule_grid_html(html)
-    except ValueError:
-        if tag == "span":
-            return
-        raise
+    parsed = parse_schedule_grid_html(html)
     (tmp_path / "schedule_clean_latest.json").write_text(json.dumps(parsed), encoding="utf-8")
     monkeypatch.setattr(api, "OUTPUT_DIR", tmp_path)
     now = datetime(2026, 10, 20, 7, tzinfo=ZoneInfo("Asia/Shanghai"))
     monkeypatch.setattr(api, "_now_dt", lambda timezone: now)
     data = api.schedule_query(view="week")
-    if tag == "span" and not data.get("success"):
-        return
     assert data["success"]
     tuesday = pages(data, "schedule_query").split("## 星期二")[1].split("## 星期三")[0]
-    assert "数据结构" in tuesday or (tag == "span" and not data.get("week_filter_complete")
-                                  and "当天无课" not in tuesday), tuesday
+    assert "数据结构" in tuesday and "当天无课" not in tuesday, tuesday
 
 
 def test_week_card_assigns_each_course_to_its_actual_day():
@@ -181,7 +183,8 @@ def test_mismatched_transcript_total_must_be_flagged(monkeypatch):
     monkeypatch.setattr(grades.GradeClient, "read", lambda self: grades.parse_transcript(html))
     data = grades.query_grades(NS(session=NS(close=lambda: None)), "demo", view="list")
     text = pages(data, "grade_query")
-    assert not data["success"] or any(s in text for s in ("不完整", "不一致", "待核验", "缺失")), text
+    assert not data["success"] and data["error_code"] == "grade_count_mismatch"
+    assert "不一致" in text, text
 
 
 def test_nonperfect_quiz_score_is_not_the_maximum():
