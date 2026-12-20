@@ -14,12 +14,16 @@ from dataclasses import dataclass
 
 import httpx
 from Crypto.Cipher import DES3
+from Crypto.Util.Padding import pad, unpad
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 AUTH_ROOT = "https://app.17wanxiao.com/campus/"
-CHANGE_KEY_URL = AUTH_ROOT + "cam_iface46/exchangeSecretkey.action"
-LOGIN_URL = AUTH_ROOT + "cam_iface46/loginnew.action"
+KEY_METHOD = "cam_iface46/exchangeSecretkey.action"
+LOGIN_METHOD = "cam_iface46/loginnew.action"
+SMS_SEND_METHOD = "cam_iface46/gainMatrixCaptcha543.action"
+CHANGE_KEY_URL = AUTH_ROOT + KEY_METHOD
+LOGIN_URL = AUTH_ROOT + LOGIN_METHOD
 IV = b"66666666"
 RSA_BLOCK = 128
 DEFAULT_DEVICE = {
@@ -60,34 +64,36 @@ def _des(data: bytes, key: str, *, decrypt: bool = False) -> bytes:
     """DESede/CBC 加 PKCS5 填充，对应 Java 的 PKCS5Padding。"""
     cipher = DES3.new(key.encode("utf-8")[:24], DES3.MODE_CBC, IV)
     if decrypt:
-        if not data:
-            raise ValueError("empty ciphertext")
-        padded = cipher.decrypt(data)
-        pad = padded[-1]
-        if not 1 <= pad <= 8 or pad > len(padded):
-            raise ValueError("invalid PKCS5 padding")
-        return padded[:-pad]
-    pad = 8 - len(data) % 8
-    return cipher.encrypt(data + bytes([pad]) * pad)
+        return unpad(cipher.decrypt(data), DES3.block_size)
+    return cipher.encrypt(pad(data, DES3.block_size))
 
 
-def exchange_secret(http: httpx.Client, *, root: str = AUTH_ROOT) -> CampusSession:
-    """RSA-1024 交换：上传公钥，取回 3DES 密钥与会话号。"""
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
-    public_der = private_key.public_key().public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    body = json.dumps({"key": _android_b64(public_der)}, separators=(",", ":")).encode("utf-8")
+def _post(http, url, payload, *, signed=False):
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+    headers = {"Content-Type": "application/text"}
+    if signed:
+        headers["campusSign"] = hashlib.sha256(body).hexdigest()
     try:
-        response = http.post(root + "cam_iface46/exchangeSecretkey.action", content=body,
-                             headers={"Content-Type": "application/text"})
+        response = http.post(url, content=body, headers=headers)
     except httpx.DecodingError:
-        raise AuthError("密钥交换响应无法解码。") from None
+        raise AuthError("登录响应无法解码。") from None
     except httpx.TimeoutException:
         raise AuthTimeout("完美校园登录超时。") from None
     except httpx.RequestError:
         raise AuthNetworkError("无法连接完美校园登录接口。") from None
     if response.status_code != 200:
-        raise AuthError(f"密钥交换返回 HTTP {response.status_code}。")
+        raise AuthError(f"完美校园接口返回 HTTP {response.status_code}。")
+    if signed and response.headers.get("campusSign", "").lower() != hashlib.sha256(response.content).hexdigest():
+        raise AuthError("登录响应签名不匹配。")
+    return response
+
+
+def exchange_secret(http: httpx.Client, *, root: str = AUTH_ROOT) -> CampusSession:
+    """向登录服务提交公钥，读取本次登录使用的密钥与会话号。"""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    public_der = private_key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    response = _post(http, root + KEY_METHOD, {"key": _android_b64(public_der)})
     try:
         ciphertext = base64.b64decode(response.content)
         plain = b"".join(
@@ -104,33 +110,40 @@ def exchange_secret(http: httpx.Client, *, root: str = AUTH_ROOT) -> CampusSessi
     return CampusSession(data["key"], data["session"])
 
 
-def _envelope(inner: dict, session: CampusSession) -> tuple[bytes, str]:
-    data = _android_b64(_des(json.dumps(inner, separators=(",", ":"), ensure_ascii=False).encode(), session.key))
-    body = json.dumps({"session": session.session, "data": data}, separators=(",", ":"),
-                      ensure_ascii=False).encode("utf-8")
-    return body, hashlib.sha256(body).hexdigest()
+def _decode(outer, session):
+    return json.loads(_des(base64.b64decode(outer["data"]), session.key, decrypt=True))
 
 
-def _open(response: httpx.Response, session: CampusSession) -> dict:
-    if response.status_code != 200:
-        raise AuthError(f"登录接口返回 HTTP {response.status_code}。")
-    if response.headers.get("campusSign", "").lower() != hashlib.sha256(response.content).hexdigest():
-        raise AuthError("登录响应签名不匹配。")
+def _request(http, session, inner, *, method=LOGIN_METHOD, root=AUTH_ROOT):
+    """登录请求必须取得用户对象，发送验证码只需确认回执。"""
+    data = json.dumps(inner, separators=(",", ":"), ensure_ascii=False).encode()
+    payload = {"session": session.session, "data": _android_b64(_des(data, session.key))}
+    response = _post(http, root + method, payload, signed=True)
     try:
         outer = response.json()
     except ValueError:
         raise AuthError("登录响应无法解析。") from None
     if not isinstance(outer, dict):
         raise AuthError("登录响应不是 JSON 对象。")
-    # 实测外层键为 code_/message_/result_；内层 data 仅在成功时出现。
-    code = outer.get("code_", outer.get("code"))
+
+    code = str(outer.get("code_", outer.get("code")) or "0")
     result = outer.get("result_", outer.get("result"))
-    if str(code or "0") != "0" or result is False:
-        if str(code) == "100600":
+    if method == SMS_SEND_METHOD:
+        if code != "0" and result is not True:
+            raise AuthError(f"{outer.get('message_') or outer.get('message') or '接口失败。'}（code {code}）")
+        if outer.get("data"):
+            try:
+                outer["data_plain"] = _decode(outer, session)
+            except (ValueError, TypeError):
+                pass  # 短信回执中的附加数据是可选的。
+        return outer
+    if code != "0" or result is False:
+        if code == "100600":
             raise AuthCredentialsError("完美校园登录态已失效（code 100600）。")
         raise AuthError("完美校园未接受本次登录请求。")
+
     try:
-        data = json.loads(_des(base64.b64decode(outer["data"]), session.key, decrypt=True).decode("utf-8"))
+        data = _decode(outer, session)
     except (ValueError, KeyError, TypeError):
         raise AuthError("登录响应缺少有效数据。") from None
     if not isinstance(data, dict) or not isinstance(data.get("user"), dict):
@@ -138,57 +151,12 @@ def _open(response: httpx.Response, session: CampusSession) -> dict:
     return data["user"]
 
 
-def _post_login(http: httpx.Client, session: CampusSession, inner: dict, *, root: str = AUTH_ROOT) -> dict:
-    body, sign = _envelope(inner, session)
-    try:
-        response = http.post(root + "cam_iface46/loginnew.action", content=body,
-                             headers={"Content-Type": "application/text", "campusSign": sign})
-    except httpx.DecodingError:
-        raise AuthError("登录响应无法解码。") from None
-    except httpx.TimeoutException:
-        raise AuthTimeout("完美校园登录超时。") from None
-    except httpx.RequestError:
-        raise AuthNetworkError("无法连接完美校园登录接口。") from None
-    return _open(response, session)
-
-
-def _post_enveloped(http: httpx.Client, session: CampusSession, method: str, inner: dict,
-                    *, root: str = AUTH_ROOT) -> dict:
-    """同封装的其他登录前接口；成功返回外层 JSON，data 已解密为 data_plain。"""
-    body, sign = _envelope(inner, session)
-    try:
-        response = http.post(root + method, content=body,
-                             headers={"Content-Type": "application/text", "campusSign": sign})
-    except httpx.RequestError:
-        raise AuthError("无法连接完美校园接口。") from None
-    if response.status_code != 200:
-        raise AuthError(f"接口返回 HTTP {response.status_code}。")
-    if response.headers.get("campusSign", "").lower() != hashlib.sha256(response.content).hexdigest():
-        raise AuthError("接口响应签名不匹配。")
-    try:
-        outer = response.json()
-    except ValueError:
-        raise AuthError("接口响应无法解析。") from None
-    if not isinstance(outer, dict):
-        raise AuthError("接口响应不是 JSON 对象。")
-    code = outer.get("code_", outer.get("code"))
-    if str(code or "0") != "0" and outer.get("result_", outer.get("result")) is not True:
-        raise AuthError(f"{outer.get('message_') or outer.get('message') or '接口失败。'}（code {code}）")
-    if outer.get("data"):
-        try:
-            outer["data_plain"] = json.loads(
-                _des(base64.b64decode(outer["data"]), session.key, decrypt=True).decode("utf-8"))
-        except (ValueError, KeyError):
-            pass
-    return outer
-
-
 def _device_fields(device: dict | None) -> dict:
     fields = {**DEFAULT_DEVICE, **(device or {})}
     # 实测缺少 deviceId 时服务端直接 500；调用方应传入固定值以保持设备一致。
     if not fields.get("deviceId"):
         fields["deviceId"] = str(uuid.uuid4())
-    fields["requestMethod"] = "cam_iface46/loginnew.action"
+    fields["requestMethod"] = LOGIN_METHOD
     return {key: value for key, value in fields.items() if value not in ("", None)}
 
 
@@ -201,7 +169,7 @@ def login_password(http: httpx.Client, *, account: str, password: str, session: 
         **_device_fields(device), "type": "1", "userName": account,
         "password": [_android_b64(_des(char.encode("utf-8"), session.key)) for char in password],
     }
-    return _post_login(http, session, inner)
+    return _request(http, session, inner)
 
 
 def login_token(http: httpx.Client, *, user_id: str, user_name: str, token: str, session: CampusSession,
@@ -211,10 +179,7 @@ def login_token(http: httpx.Client, *, user_id: str, user_name: str, token: str,
         raise AuthError("续期需要 token、userId 和 userName。")
     inner = {**_device_fields(device), "type": "3", "userId": str(user_id),
              "userName": user_name, "token": token}
-    return _post_login(http, session, inner)
-
-
-SMS_SEND_METHOD = "cam_iface46/gainMatrixCaptcha543.action"
+    return _request(http, session, inner)
 
 
 def send_sms_code(http: httpx.Client, *, mobile: str, session: CampusSession,
@@ -225,7 +190,7 @@ def send_sms_code(http: httpx.Client, *, mobile: str, session: CampusSession,
         raise AuthError("需要手机号。")
     inner = {"action": action, "confirm": True, "deviceId": _device_fields(device)["deviceId"],
              "mobile": mobile.strip(), "type": "sms"}
-    return _post_enveloped(http, session, SMS_SEND_METHOD, inner, root=root)
+    return _request(http, session, inner, method=SMS_SEND_METHOD, root=root)
 
 
 def login_sms(http: httpx.Client, *, mobile: str, code: str, session: CampusSession,
@@ -234,7 +199,7 @@ def login_sms(http: httpx.Client, *, mobile: str, code: str, session: CampusSess
     if not mobile.strip() or not code.strip():
         raise AuthError("需要手机号和验证码。")
     inner = {**_device_fields(device), "type": "2", "userName": mobile.strip(), "sms": code.strip()}
-    return _post_login(http, session, inner)
+    return _request(http, session, inner)
 
 
 def login_and_refresh(http: httpx.Client, *, token: str, user_id: str, user_name: str,
