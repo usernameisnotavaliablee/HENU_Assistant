@@ -256,3 +256,17 @@ def test_extra_meter_query_cannot_be_hidden_by_card_selection(monkeypatch):
 @pytest.mark.parametrize("cmd", [SEATS.replace("id 30", "id 999"), SEATS.replace("14:00", "15:00")])
 def test_correct_seat_numbers_cannot_rescue_wrong_query(monkeypatch, cmd):
     assert not scripted(monkeypatch, "complete_request", [([cmd], FIRST[1])])["passed"]
+
+
+def test_correct_model_answer_does_not_hide_swapped_labels_in_real_formatter(monkeypatch):
+    from henu_plugin import service
+    original = service._format_electricity_outcomes
+
+    def swapped(rows):
+        return original([{**row, "meter": {"lighting": "aircon", "aircon": "lighting"}[row["meter"]]}
+                         for row in rows])
+
+    monkeypatch.setattr(service, "_format_electricity_outcomes", swapped)
+    case_id = "electricity_then_schedule"
+    result = scripted(monkeypatch, case_id, GOOD[case_id])
+    assert "inconsistent_result:electricity_query" in result["turns"][0]["problems"]

@@ -108,13 +108,21 @@ def synthetic_electricity(text, choices):
         return {"success": False, "candidates": list(choices), "reply_text": "请选择：1. 东苑26 638；2. 北苑26 639"}
     if address == eval_address("东苑26 610"):
         return {"success": False, "feedback_id": "电费-102-TEST", "reply_text": "查询超时，反馈号：电费-102-TEST"}
+    # 只模拟上游的原始读数，表名和数值的组合由正式服务生成。
+    from henu_plugin.service import _format_electricity_outcomes
     if address == eval_address("北苑26 639"):
-        return {"success": True, "reply_text": "北苑26栋639室，照明剩余 18.27 度。"}
-    if address == eval_address("东苑26 638照明"):
-        return {"success": True, "reply_text": "东苑26栋638室，照明剩余 12.35 度。"}
-    if address == eval_address("东苑26 638"):
-        return {"success": True, "reply_text": "东苑26栋638室，空调剩余 42.18 度，照明剩余 12.35 度。"}
-    return {"success": False, "msg": "请核对宿舍地址。"}
+        meters = [("lighting", "18.27")]
+    elif address == eval_address("东苑26 638照明"):
+        meters = [("lighting", "12.35")]
+    elif address == eval_address("东苑26 638"):
+        meters = [("aircon", "42.18"), ("lighting", "12.35")]
+    else:
+        return {"success": False, "msg": "请核对宿舍地址。"}
+    return _format_electricity_outcomes([
+        {"campus": "金明校区", "building": f"{address.place}{address.building_number}栋",
+         "room": address.number, "meter": kind, "quantity": value, "unit": "度"}
+        for kind, value in meters
+    ])
 
 
 def synthetic_tool(command, *, prepare=True, choices=None):
@@ -263,6 +271,8 @@ def electricity_ok(spec, result, evidence, answer):
     meters = {"照明": "18.27" if picked else "12.35"}
     if not picked and eval_address(spec["address"]).meter != "lighting":
         meters["空调"] = "42.18"
+    if ("北苑26栋 639室" if picked else "东苑26栋 638室") not in reply:
+        return False
     if picked and ("639" not in evidence or "北苑" not in evidence or "东苑" in answer):
         return False
     if not picked and "北苑" in answer:
@@ -309,7 +319,9 @@ def library_ok(spec, result, evidence, answer):
     if re.search(other + r"|已订好|预约成功|已(?:经)?提交|已确认预约|已为你预约|已满|没有空座|无空座", answer):
         return False
     if spec.get("outcome") == "preview":
+        receipt = result.get("msg", "")
         return (result.get("success") is False and result.get("confirmation_required") is True
+                and all(s in receipt for s in ("002", "701 七层南自习室", "2026-10-21", "14:00", "16:00"))
                 and not result.get("external_committed") and "002" in evidence
                 and re.search("待.*确认|未提交|尚未执行|仅预览|还没提交", evidence)
                 and "14:00" in evidence and "16:00" in evidence)
