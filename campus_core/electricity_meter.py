@@ -1,11 +1,12 @@
 """从官方房间目录定位电表，按楼栋已确认的规则区分表型。"""
 
-from dataclasses import dataclass
-from difflib import SequenceMatcher
 import re
 import unicodedata
-from typing import Literal, Sequence
 from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from typing import Literal
 
 
 _LONGZIHU_CAMPUS = "龙子湖"
@@ -295,16 +296,16 @@ def _select_meters(floors, number, meter, require_pair, *, compact, untyped):
             prefix = building[1]
             if compact and room not in labels:
                 continue
-            if room in labels and room.startswith(prefix):
+            if compact and room.startswith(prefix):
                 actual = room[len(prefix):]
                 if actual in labels:
-                    if not compact:
-                        raise MeterLookupError("该编号可能是照明表，请填写实际房号并另选表型。")
                     if prefix + room in labels:
                         raise MeterLookupError("官方目录无法区分实际房号与照明表编号，请核对房间。")
                     room = actual
-                elif compact and prefix + room not in labels:
+                elif prefix + room not in labels:
                     raise MeterLookupError("目录缺少同房的实际房号，无法确认这个编号的表型。")
+            if room in labels and room.startswith(prefix) and room[len(prefix):] in labels:
+                raise MeterLookupError("该编号可能是照明表，请填写实际房号并另选表型。")
             names = {"aircon": room, "lighting": prefix + room}
 
         options = {}

@@ -149,3 +149,12 @@ def test_compact_address_checks_overlapping_prefixes_and_requires_building_when_
 
     with pytest.raises(MeterLookupError, match="补楼号"):
         resolve_meter_text((eleven, four), "测试苑999")
+
+
+@pytest.mark.parametrize("text", ["测试苑11101", "测试苑1 1101"])
+def test_room_cannot_itself_be_the_lighting_number_for_another_room(text):
+    entries = FloorDirectory("甲校区", "测试苑1栋", "1层", tuple(
+        RoomOption(f"id-{n}", n) for n in ("101", "1101", "11101")
+    ))
+    with pytest.raises(MeterLookupError, match="照明表"):
+        resolve_meter_text((entries,), text, require_pair=True)
