@@ -1,13 +1,28 @@
 """会话受限与网络异常的回归测试。"""
 
+import io
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
+from campus_core import electricity_client as ec
+from campus_core.atomic_io import atomic_write_json
 from campus_core.electricity_client import (
     ORIGIN, PAY_EXCHANGE, ROOM_ACCESS, ElectricityAccessDenied, ElectricityNetworkError,
     _exchange_cookie, query_address, query_saved)
+from henu_plugin.service import HenuPluginService
+
+
+def _directory(lamp="lamp"):
+    return [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
+             "rooms": [{"id": "air", "name": "638房间"}, {"id": lamp, "name": "26638房间"}]}]
 
 
 def _context():
@@ -23,8 +38,6 @@ def _context():
 ])
 def test_broken_electricity_path_does_not_prevent_plugin_startup(monkeypatch, tmp_path, caplog, config, reason):
     import asyncio
-    from types import SimpleNamespace
-    from unittest.mock import Mock
 
     from henu_plugin import custom_events, library_automation, library_seat_alerts, schedule_reminders, service
     from main import HenuAssistantPlugin
@@ -74,8 +87,6 @@ def test_use_flag_zero_is_access_denied_not_auth():
 
 
 def test_access_denied_does_not_trigger_refresh(monkeypatch, tmp_path):
-    from campus_core import electricity_client as ec
-
     path = tmp_path / "context.json"
     path.write_text('{"cookie":"TEST=x","referer":"%s","schoolcode":"s","payProId":"p",'
                     '"businesstype":"b","session_id":"sess"}' % (ORIGIN + "/CloudPayment/bill/selectPayProject.do"),
@@ -104,11 +115,8 @@ def test_exchange_network_error_is_wrapped():
 ])
 def test_renewal_failure_reaches_bot_without_overwriting_context(monkeypatch, tmp_path, failure, message):
     import hashlib
-    import json
 
     from campus_core import wmxy_auth
-    from campus_core.atomic_io import atomic_write_json
-    from henu_plugin.service import HenuPluginService
 
     path = tmp_path / "context.json"
     atomic_write_json(path, {**_context(), "session_id": "old-session", "login_token": "old-token",
@@ -139,13 +147,6 @@ def test_renewal_failure_reaches_bot_without_overwriting_context(monkeypatch, tm
 
 
 def test_reimport_invalidates_directory_when_project_changes(monkeypatch, tmp_path):
-    import io
-    import json
-    import sys
-
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
     atomic_write_json(path, {**_context(), "directory": [], "login_token": "previous-token"})
     imported = {**_context(), "payProId": "new-project"}
@@ -157,12 +158,7 @@ def test_reimport_invalidates_directory_when_project_changes(monkeypatch, tmp_pa
 
 
 def test_wmxy_login_validates_project_and_keeps_old_cookie_on_exchange_failure(monkeypatch, tmp_path):
-    import json
     import runpy
-    import sys
-    from types import SimpleNamespace
-
-    from campus_core.atomic_io import atomic_write_json
 
     main = runpy.run_path(str(Path(__file__).parents[1] / "ops" / "wmxy-login.py"))["main"]
     path = tmp_path / "context.json"
@@ -197,16 +193,6 @@ def test_wmxy_login_validates_project_and_keeps_old_cookie_on_exchange_failure(m
 
 
 def test_reimport_waits_for_refresh_and_keeps_latest_token(monkeypatch, tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    import io
-    import json
-    import sys
-    from threading import Event
-    from types import SimpleNamespace
-
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
     atomic_write_json(path, {
         **_context(), "session_id": "stale", "login_token": "old-token",
@@ -250,8 +236,6 @@ def test_reimport_waits_for_refresh_and_keeps_latest_token(monkeypatch, tmp_path
 
 
 def test_file_transaction_times_out_before_entering_busy_transaction(tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-
     from campus_core.atomic_io import file_transaction
 
     path = tmp_path / "context.json"
@@ -267,9 +251,6 @@ def test_file_transaction_times_out_before_entering_busy_transaction(tmp_path):
 
 
 def test_file_transaction_passes_remaining_budget_to_file_lock(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
     from campus_core import atomic_io
 
     process_lock = Mock()
@@ -288,11 +269,6 @@ def test_file_transaction_passes_remaining_budget_to_file_lock(monkeypatch, tmp_
 
 
 def test_request_budget_stops_later_requests_and_shrinks_timeout(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
     atomic_write_json(path, _context())
     clock = [100.0]
@@ -342,12 +318,6 @@ def test_exchange_origin_policy_and_same_origin_hop_limit():
 ])
 def test_reimport_separates_credentials_and_cached_directory(monkeypatch, tmp_path, overrides,
                                                             keep_option, keeps_renewal, keeps_directory):
-    import io
-    import sys
-
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
     credentials = {
         "login_token": "old-token", "session_id": "old-session", "custom_id": "old-customer",
@@ -372,7 +342,6 @@ def test_reimport_separates_credentials_and_cached_directory(monkeypatch, tmp_pa
 
 def test_permission_failure_has_searchable_feedback(monkeypatch, tmp_path, caplog):
     from campus_core.empty_classroom import lock
-    from henu_plugin.service import HenuPluginService
 
     path = tmp_path / "private-room-name.json"
     monkeypatch.setenv("HENU_ELECTRICITY_CONTEXT", str(path))
@@ -388,11 +357,6 @@ def test_permission_failure_has_searchable_feedback(monkeypatch, tmp_path, caplo
 
 
 def test_parallel_rooms_share_one_renewal_and_keep_reimport(monkeypatch, tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier, Event
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "ctx"
     stale = {**_context(), "session_id": "old", "user_id": "alice"}
     atomic_write_json(path, stale)
@@ -427,10 +391,6 @@ def test_parallel_rooms_share_one_renewal_and_keep_reimport(monkeypatch, tmp_pat
 
 
 def test_two_overlapping_expired_requests_share_a_failed_renewal(monkeypatch, tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
     path = tmp_path / "ctx"
     atomic_write_json(path, {**_context(), "session_id": "old"})
     both = Barrier(2)
@@ -452,8 +412,6 @@ def test_two_overlapping_expired_requests_share_a_failed_renewal(monkeypatch, tm
 
 
 def test_unrelated_cookie_rotation_does_not_skip_renewal(monkeypatch, tmp_path):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
     path = tmp_path / "operator"
     old = {**_context(), "cookie": "SESSION=old", "session_id": "renewable"}
     atomic_write_json(path, old)
@@ -471,8 +429,6 @@ def test_unrelated_cookie_rotation_does_not_skip_renewal(monkeypatch, tmp_path):
 
 
 def test_empty_cookie_on_success_does_not_break_next_query(tmp_path, monkeypatch):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
     path = tmp_path / "operator"
     original = {**_context(), "cookie": "SESSION=old", "session_id": "renewable"}
     atomic_write_json(path, original)
@@ -483,7 +439,6 @@ def test_empty_cookie_on_success_does_not_break_next_query(tmp_path, monkeypatch
 
 
 def test_partial_403_keeps_other_reading():
-    from campus_core import electricity_client as ec
     context = {**_context(), "directory": [{
         "campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
         "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
@@ -497,13 +452,8 @@ def test_partial_403_keeps_other_reading():
 
 
 def test_optional_cookie_write_failure_keeps_partial_reading(tmp_path, monkeypatch, caplog):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
-    atomic_write_json(path, {**_context(), "directory": [
-        {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-         "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]})
+    atomic_write_json(path, {**_context(), "directory": _directory()})
     original = path.read_bytes()
 
     def school(request):
@@ -527,13 +477,8 @@ def test_optional_cookie_write_failure_keeps_partial_reading(tmp_path, monkeypat
 
 @pytest.mark.parametrize("malformed", ["line\nbreak", "x" * 4097])
 def test_bad_meter_reference_does_not_hide_the_valid_reading(tmp_path, monkeypatch, malformed):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
-    atomic_write_json(path, {**_context(), "directory": [
-        {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-         "rooms": [{"id": "air", "name": "638房间"}, {"id": malformed, "name": "26638房间"}]}]})
+    atomic_write_json(path, {**_context(), "directory": _directory(malformed)})
 
     def school(request):
         assert request.url.params["roomverify"] == "air"
@@ -548,18 +493,12 @@ def test_bad_meter_reference_does_not_hide_the_valid_reading(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("expired", ["air", "lamp"])
-@pytest.mark.parametrize("renewal", ["unavailable", "failed", "renewed", "expired_again"])
+@pytest.mark.parametrize("renewal", ["unavailable", "failed", "renewed", "expired_again", "partial_retry"])
 def test_partial_auth_error_preserves_other_reading_and_only_retries_missing(
     tmp_path, monkeypatch, expired, renewal,
 ):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-    from henu_plugin.service import HenuPluginService
-
     path = tmp_path / "context.json"
-    context = {**_context(), "cookie": "SESSION=old", "directory": [{
-        "campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-        "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    context = {**_context(), "cookie": "SESSION=old", "directory": _directory()}
     if renewal != "unavailable":
         context["session_id"] = "renewable"
     atomic_write_json(path, context)
@@ -579,6 +518,11 @@ def test_partial_auth_error_preserves_other_reading_and_only_retries_missing(
         assert url == ec.ROOM_STATE
         meter = request.url.params["roomverify"]
         reads.append(meter)
+        if renewal == "partial_retry":
+            if request.headers["Cookie"] == "SESSION=old" or meter == expired:
+                return httpx.Response(200, json={"returncode": "-600"})
+            return httpx.Response(200, headers={"Set-Cookie": "SESSION=rotated; Path=/"},
+                                  json={"returncode": "100", "quantity": "42", "quantityunit": "度"})
         if meter == expired and (request.headers["Cookie"] == "SESSION=old" or renewal == "expired_again"):
             return httpx.Response(200, json={"returncode": "-600"})
         quantity = "18" if meter == expired else "42"
@@ -592,6 +536,11 @@ def test_partial_auth_error_preserves_other_reading_and_only_retries_missing(
     lines = result["reply_text"].splitlines()
     available, missing = ("照明", "空调") if expired == "air" else ("空调", "照明")
     assert f"{available}：剩余 42 度" in lines
+    if renewal == "partial_retry":
+        assert reads == ["air", "lamp"] * 2 and len(renewals) == 1
+        assert ec._load_context(path)["cookie"] == "SESSION=rotated"
+        assert any(line.startswith(f"{missing}：") and "登录态已失效" in line for line in lines)
+        return
     expected = {"unavailable": "登录态已失效", "failed": "HTTP 503",
                 "renewed": "剩余 18 度", "expired_again": "登录态已失效"}
     assert any(line.startswith(f"{missing}：") and expected[renewal] in line for line in lines)
@@ -601,12 +550,9 @@ def test_partial_auth_error_preserves_other_reading_and_only_retries_missing(
 
 def test_meter_keys_use_verified_directory_and_waiting_read_window():
     import time
-    from unittest.mock import Mock
-    from campus_core import electricity_client as ec
     from henu_plugin.electricity_queue import MeterReads
 
-    ctx = {"directory": [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-                          "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    ctx = {"directory": _directory()}
     def key(text):
         return ec.meter_job_key(ctx, ec.parse_meter_text(text))
     assert key("东苑26 638照明") == key("东苑26638照明")
@@ -625,10 +571,25 @@ def test_meter_keys_use_verified_directory_and_waiting_read_window():
     assert school.call_count == 3
 
 
+def test_stalled_meter_cannot_hold_the_next_query_or_replace_its_reading(monkeypatch):
+    from henu_plugin import electricity_queue as queue
+
+    now = 0
+    monkeypatch.setattr(queue, "time", SimpleNamespace(monotonic=lambda: now))
+    reads = queue.MeterReads()
+
+    def stalled_read():
+        nonlocal now
+        now = 60
+        assert reads.read("account", now, now + 0.01, "lamp", lambda: 28) == 28
+        return 31
+
+    assert reads.read("account", now, 20, "lamp", stalled_read) == 31
+    assert reads.read("account", now, 80, "lamp", lambda: 12) == 28
+
+
 def test_failed_renewal_is_shared_by_two_processes(tmp_path, monkeypatch):
     import multiprocessing
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
     if "fork" not in multiprocessing.get_all_start_methods():
         pytest.skip("uses fork to share the simulated upstream")
     mp = multiprocessing.get_context("fork")
@@ -657,7 +618,6 @@ def test_failed_renewal_is_shared_by_two_processes(tmp_path, monkeypatch):
 
 
 def test_legacy_and_scoped_jars_share_the_same_login_stamp():
-    from campus_core import electricity_client as ec
     old = {**_context(), "session_id": "renewable", "cookie": "SESSION=old"}
     host = httpx.URL(ec.ORIGIN).host
     jar = {**old, "cookie_jar": [["SESSION", "old", host, "/", False, None],
@@ -669,14 +629,10 @@ def test_legacy_and_scoped_jars_share_the_same_login_stamp():
 
 @pytest.mark.parametrize(("cookie_path", "expires"), [("/", 1), ("/CloudPayment/bill", None)])
 def test_unusable_page_session_renews_even_with_another_cookie(tmp_path, monkeypatch, cookie_path, expires):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
     host, path = httpx.URL(ec.ORIGIN).host, tmp_path / "ctx"
     context = {**_context(), "cookie": "SESSION=old", "session_id": "renewable",
                "cookie_jar": [["SESSION", "old", host, cookie_path, True, expires],
-                              ["route", "ordinary", host, "/", True, None]], "directory": [
-                   {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-                    "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+                              ["route", "ordinary", host, "/", True, None]], "directory": _directory()}
     atomic_write_json(path, context)
     calls = []
     def renew(path, **kwargs):
@@ -696,9 +652,6 @@ def test_unusable_page_session_renews_even_with_another_cookie(tmp_path, monkeyp
 
 
 def test_valid_session_for_request_url_does_not_turn_http_403_into_expiry(tmp_path, monkeypatch):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
     atomic_write_json(path, {**_context(), "cookie": "SESSION=parent", "session_id": "renewable",
         "cookie_jar": [["SESSION", "parent", ".17wanxiao.com", "/CloudPayment/user", True, None]]})
@@ -716,13 +669,8 @@ def test_valid_session_for_request_url_does_not_turn_http_403_into_expiry(tmp_pa
 
 @pytest.mark.parametrize(("renewable", "auto_refresh"), [(True, False), (False, True), (True, True)])
 def test_plain_read_does_not_open_a_broken_renewal_receipt(tmp_path, monkeypatch, renewable, auto_refresh):
-    from campus_core import electricity_client as ec
-    from campus_core.atomic_io import atomic_write_json
-
     path = tmp_path / "context.json"
-    context = {**_context(), "directory": [
-        {"campus": "金明校区", "building": "东苑26号公寓", "floor": "6层",
-         "rooms": [{"id": "air", "name": "638房间"}, {"id": "lamp", "name": "26638房间"}]}]}
+    context = {**_context(), "directory": _directory()}
     if renewable:
         context.update(session_id="renewable", cookie="SESSION=fixture")
     atomic_write_json(path, context)

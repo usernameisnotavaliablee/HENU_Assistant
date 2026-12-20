@@ -584,10 +584,13 @@ def _http_client(deadline: float | None) -> httpx.Client:
 
 def _query_once(context, address, deadline, progress, read_meter):
     with _http_client(deadline) as http:
+        # 补查只跑一次。此时仍有失败表也要保存另一块表带回的有效更新。
+        resuming = bool(progress.results)
         progress.read(http, context, address, read_meter, deadline)
-        for value in progress.results.values():
-            if isinstance(value, ElectricityAuthError):
-                raise value
+        if not resuming:
+            for value in progress.results.values():
+                if isinstance(value, ElectricityAuthError):
+                    raise value
         return _finish_readings(progress.results, progress.on_meter_error), _reading_cookies(http, context)
 
 
