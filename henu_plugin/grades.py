@@ -69,7 +69,7 @@ def parse_transcript(markup: str) -> dict[str, Any]:
                 for row in rows:
                     if row and row[0] in {"合计", "总计"} and len(row) == len(summary_header):
                         values = {name: _number(value) for name, value in zip(summary_header, row) if name}
-                        totals.append(values)
+                        totals.append((row[0], values))
             continue
         if len(headings) != len(HEADERS) or set(headings) != set(HEADERS):
             raise GradeError("grade_page_unrecognized", "成绩表头发生变化，未按旧列序读取。")
@@ -101,7 +101,12 @@ def parse_transcript(markup: str) -> dict[str, Any]:
             })
     if not recognized:
         raise GradeError("grade_page_unrecognized", "没有找到可核对表头的成绩表，未将其当作没有成绩。")
-    verified = [item for item in totals if item.get("修读课程环节数") == len(records)]
+    # A smaller 合计 may be a term subtotal. A larger one proves rows are missing.
+    for label, item in totals:
+        count = item.get("修读课程环节数")
+        if count is not None and (count > len(records) or (label == "总计" and count != len(records))):
+            raise GradeError("grade_count_mismatch", "学校汇总与成绩明细门数不一致，未返回不完整成绩或计算绩点。")
+    verified = [item for _, item in totals if item.get("修读课程环节数") == len(records)]
     school_total = verified[0] if len(verified) == 1 else None
     return {"records": records, "school_total": school_total}
 

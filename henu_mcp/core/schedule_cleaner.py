@@ -99,11 +99,12 @@ def _parse_schedule_grid_doc(doc: html.HtmlElement) -> dict[str, Any]:
     table = tables[0]
     rows = table.xpath(".//tr")
     weekdays = _extract_weekdays(table)
-    if not weekdays:
-        raise ValueError("未解析到星期表头")
+    if not weekdays or any(day not in WEEKDAY_ORDER for day in weekdays) or len(set(weekdays)) != len(weekdays):
+        raise ValueError("课表星期表头无法识别，未更新课表")
 
     schedule: dict[str, list[dict[str, str]]] = {day: [] for day in weekdays}
 
+    seen_slot = False
     for row in rows[1:]:
         tds = row.xpath("./td")
         if not tds:
@@ -131,13 +132,19 @@ def _parse_schedule_grid_doc(doc: html.HtmlElement) -> dict[str, Any]:
                 section = "晚上"
 
         if slot_key not in SLOT_FALLBACK:
+            if row.xpath(".//div[.//font or .//span]"):
+                raise ValueError("课表节次无法识别，未更新课表")
             continue
 
+        seen_slot = True
         weekday_cells = tds[start_idx : start_idx + len(weekdays)]
         for idx, td in enumerate(weekday_cells):
             day = weekdays[idx]
-            blocks = td.xpath(".//div[.//font]")
+            # A layout wrapper may contain multiple independent course blocks.
+            blocks = td.xpath(".//div[.//font or .//span][not(.//div[.//font or .//span])]")
             if not blocks:
+                if _norm(td.text_content()):
+                    raise ValueError(f"{day}有无法识别的课程内容，未更新课表")
                 continue
 
             for block in blocks:
@@ -163,6 +170,8 @@ def _parse_schedule_grid_doc(doc: html.HtmlElement) -> dict[str, Any]:
                     }
                 )
 
+    if not seen_slot:
+        raise ValueError("课表没有可识别的节次，未更新课表")
     for day, items in schedule.items():
         items.sort(key=lambda row: SLOT_ORDER.get(row.get("period_key", ""), 99))
 
